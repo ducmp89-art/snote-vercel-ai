@@ -1,7 +1,7 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4 (SINGAPORE SIN1)
-// Chức năng: Edge Runtime (0ms Cold Start, chống 504) + Streaming SSE + Fail-Fast
-//            + Smart Tiering (fast_json / heavy_author) + Vision OCR
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.1 (SINGAPORE SIN1)
+// Kỹ thuật: Instant SSE Response (trả header trong 5ms -> 0% lỗi 504 Timeout)
+//           + Fail-Fast 10s/lần thử + Smart Tiering + Vision OCR
 // ============================================================================
 
 export const config = {
@@ -43,56 +43,13 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     }
 }
 
-function createGeminiSseTransform() {
-    const decoder = new TextDecoder("utf-8");
-    const encoder = new TextEncoder();
-    let buffer = "";
-
-    function parseAndEmit(lines, controller) {
-        for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith("data:")) continue;
-            const jsonStr = line.slice(5).trim();
-            if (!jsonStr || jsonStr === "[DONE]") continue;
-            try {
-                const chunk = JSON.parse(jsonStr);
-                const candidate = chunk?.candidates?.[0];
-                const parts = candidate?.content?.parts || [];
-                const text = parts
-                    .filter(p => p && !p.thought && typeof p.text === "string")
-                    .map(p => p.text)
-                    .join("");
-                if (text) {
-                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ text })}\n\n`));
-                }
-                if (candidate?.finishReason === "MAX_TOKENS") {
-                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ truncated: true })}\n\n`));
-                }
-            } catch (e) {}
-        }
-    }
-
-    return new TransformStream({
-        transform(chunk, controller) {
-            buffer += decoder.decode(chunk, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() || "";
-            parseAndEmit(lines, controller);
-        },
-        flush(controller) {
-            if (buffer.trim()) parseAndEmit([buffer], controller);
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        }
-    });
-}
-
 export default async function handler(req) {
     if (req.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: BASE_CORS });
     }
 
     if (req.method !== "POST") {
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4 (sin1)" }, 200);
+        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.1 (sin1)" }, 200);
     }
 
     let body = {};
@@ -149,13 +106,143 @@ export default async function handler(req) {
         });
     }
 
-    // Fail-Fast Timeout: giữ an toàn dưới trần Edge TTFT (25s)
-    const dynamicTimeoutMs = wantStream
-        ? (hasImages ? 18000 : 12000)
-        : (taskType === "fast_json" ? 15000 : (hasImages ? 22000 : 20000));
-
     const maxKeysToTry = Math.min(keys.length, 2);
     const startIdx = Math.floor(Math.random() * keys.length);
+
+    // ========================================================================
+    // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> KHÔNG BAO GIỜ 504)
+    // ========================================================================
+    if (wantStream) {
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder("utf-8");
+        const attemptTimeoutMs = hasImages ? 16000 : 10000;
+
+        const stream = new ReadableStream({
+            async start(controller) {
+                const sendEvent = (obj) => {
+                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+                };
+                // Gửi comment mở luồng ngay lập tức để Vercel chốt HTTP 200 + CORS
+                controller.enqueue(encoder.encode(": connected\n\n"));
+
+                let lastError = "Tất cả API Key AI đều đang bận.";
+                let succeeded = false;
+
+                for (const model of models) {
+                    if (succeeded) break;
+                    const generationConfig = { temperature, maxOutputTokens };
+                    if (model.indexOf("2.5") !== -1) {
+                        generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : 512 };
+                    }
+                    const reqPayload = {
+                        contents: [{ role: "user", parts: userParts }],
+                        generationConfig
+                    };
+                    if (sysInstruction) {
+                        reqPayload.systemInstruction = { parts: [{ text: sysInstruction }] };
+                    }
+
+                    let tried = 0;
+                    for (let offset = 0; offset < keys.length && tried < maxKeysToTry; offset++) {
+                        const apiKey = keys[(startIdx + offset) % keys.length];
+                        const pairId = `${apiKey.slice(-6)}_${model}`;
+                        if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
+                        tried++;
+
+                        controller.enqueue(encoder.encode(": trying\n\n"));
+                        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+
+                        try {
+                            const apiRes = await fetchWithTimeout(endpoint, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify(reqPayload)
+                            }, attemptTimeoutMs);
+
+                            if (apiRes.status === 429) {
+                                cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
+                                lastError = `Key giới hạn 429 (${model})`;
+                                continue;
+                            }
+                            if (apiRes.status === 404 || apiRes.status === 503) {
+                                lastError = `Model ${model} không khả dụng (${apiRes.status})`;
+                                break;
+                            }
+                            if (apiRes.status === 400) {
+                                const errData = await apiRes.json().catch(() => ({}));
+                                lastError = errData?.error?.message || "HTTP 400";
+                                if (/API_KEY|key not valid/i.test(lastError)) continue;
+                                break;
+                            }
+                            if (!apiRes.ok || !apiRes.body) {
+                                lastError = `HTTP ${apiRes.status} (${model})`;
+                                continue;
+                            }
+
+                            // Đọc luồng từ Gemini và đẩy thẳng từng mảnh chữ về trình duyệt
+                            const reader = apiRes.body.getReader();
+                            let buf = "";
+                            let emittedAny = false;
+
+                            while (true) {
+                                const { done, value } = await reader.read();
+                                if (done) break;
+                                buf += decoder.decode(value, { stream: true });
+                                const lines = buf.split("\n");
+                                buf = lines.pop() || "";
+
+                                for (const rawLine of lines) {
+                                    const line = rawLine.trim();
+                                    if (!line.startsWith("data:")) continue;
+                                    const jsonStr = line.slice(5).trim();
+                                    if (!jsonStr || jsonStr === "[DONE]") continue;
+                                    try {
+                                        const chunk = JSON.parse(jsonStr);
+                                        const cand = chunk?.candidates?.[0];
+                                        const parts = cand?.content?.parts || [];
+                                        const text = parts
+                                            .filter(p => p && !p.thought && typeof p.text === "string")
+                                            .map(p => p.text)
+                                            .join("");
+                                        if (text) {
+                                            emittedAny = true;
+                                            sendEvent({ text });
+                                        }
+                                        if (cand?.finishReason === "MAX_TOKENS") {
+                                            sendEvent({ truncated: true });
+                                        }
+                                    } catch (e) {}
+                                }
+                            }
+
+                            if (emittedAny) {
+                                succeeded = true;
+                                break;
+                            }
+                            lastError = `Luồng rỗng từ ${model}`;
+                        } catch (err) {
+                            lastError = err.name === "AbortError"
+                                ? `Model ${model} chậm quá ${Math.round(attemptTimeoutMs / 1000)}s`
+                                : (err.message || "Lỗi mạng AI.");
+                        }
+                    }
+                }
+
+                if (!succeeded) {
+                    sendEvent({ error: lastError });
+                }
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+            }
+        });
+
+        return new Response(stream, { status: 200, headers: SSE_HEADERS });
+    }
+
+    // ========================================================================
+    // NHÁNH 2: JSON TRỌN GÓI (CHO APP CŨ, ADMIN, ARENA & SAFARI iOS 12)
+    // ========================================================================
+    const dynamicTimeoutMs = taskType === "fast_json" ? 12000 : (hasImages ? 18000 : 16000);
     let lastError = "Tất cả API Key AI đều đang bận.";
 
     for (const model of models) {
@@ -163,7 +250,6 @@ export default async function handler(req) {
         if (model.indexOf("2.5") !== -1) {
             generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : 512 };
         }
-
         const reqPayload = {
             contents: [{ role: "user", parts: userParts }],
             generationConfig
@@ -179,10 +265,7 @@ export default async function handler(req) {
             if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
             tried++;
 
-            const endpoint = wantStream
-                ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`
-                : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
+            const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
             try {
                 const apiRes = await fetchWithTimeout(endpoint, {
                     method: "POST",
@@ -199,7 +282,6 @@ export default async function handler(req) {
                     lastError = `Model ${model} tạm không khả dụng (${apiRes.status})`;
                     break;
                 }
-
                 if (apiRes.status === 400) {
                     const data = await apiRes.json().catch(() => ({}));
                     const errMsg = data?.error?.message || "HTTP 400";
@@ -211,13 +293,6 @@ export default async function handler(req) {
                     break;
                 }
 
-                // NHÁNH STREAMING SSE (trả luồng ngay khi nhận byte đầu tiên, không bao giờ 504)
-                if (wantStream && apiRes.ok && apiRes.body) {
-                    const transformed = apiRes.body.pipeThrough(createGeminiSseTransform());
-                    return new Response(transformed, { status: 200, headers: SSE_HEADERS });
-                }
-
-                // NHÁNH JSON TRỌN GÓI (tương thích 100% app cũ & iOS 12)
                 const data = await apiRes.json();
                 const candidate = data?.candidates?.[0];
                 const parts = candidate?.content?.parts || [];
