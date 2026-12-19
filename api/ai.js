@@ -53,11 +53,12 @@ export default async function handler(req) {
     }
 
     let body = {};
-    try {
-        body = await req.json();
-    } catch (e) {
-        return jsonResponse({ status: "error", error: "Dữ liệu JSON không hợp lệ." }, 400);
-    }
+ try {
+     const rawBodyText = await req.text();
+     body = rawBodyText ? JSON.parse(rawBodyText) : {};
+ } catch (e) {
+     return jsonResponse({ status: "error", error: "Dữ liệu JSON không hợp lệ." }, 400);
+ }
 
     const promptText = String(body.prompt || "").trim();
     if (!promptText) {
@@ -115,7 +116,7 @@ export default async function handler(req) {
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = hasImages ? 16000 : 10000;
+        const attemptTimeoutMs = hasImages ? 22000 : 10000;
 
         const stream = new ReadableStream({
             async start(controller) {
