@@ -97,12 +97,25 @@ export default async function handler(req) {
     let hasImages = false;
     if (Array.isArray(body.images)) {
         body.images.forEach(img => {
-            if (!img || !img.dataUrl) return;
-            const m = String(img.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-            if (m) {
+            if (!img) return;
+            let mimeType = "";
+            let base64Data = "";
+
+            if (img.dataUrl) {
+                const m = String(img.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+                if (m) {
+                    mimeType = m[1];
+                    base64Data = m[2];
+                }
+            } else if (img.data) {
+                mimeType = String(img.mimeType || "image/jpeg");
+                base64Data = String(img.data).replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "");
+            }
+
+            if (mimeType && base64Data) {
                 hasImages = true;
                 if (img.label) userParts.push({ text: String(img.label) });
-                userParts.push({ inlineData: { mimeType: m[1], data: m[2] } });
+                userParts.push({ inlineData: { mimeType, data: base64Data } });
             }
         });
     }
