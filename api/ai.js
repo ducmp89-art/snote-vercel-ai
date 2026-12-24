@@ -1,7 +1,7 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2.1 (SINGAPORE SIN1)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2.2 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE Response (trả header trong 5ms -> chống 504 Timeout)
-//           + Smart 3-Tier Free-Tier Routing (loại bỏ model 404 & limit: 0)
+//           + Smart 3-Tier Free-Tier Routing + AbortError Break & maxTotalMs
 // ============================================================================
 
 export const config = {
@@ -30,6 +30,7 @@ const SSE_HEADERS = {
 const cooldownMap = new Map();
 const COOLDOWN_MS = 10 * 60 * 1000;
 const NOT_FOUND_COOLDOWN_MS = 30 * 60 * 1000;
+const TIMEOUT_COOLDOWN_MS = 2 * 60 * 1000;
 
 function jsonResponse(obj, status = 200) {
     return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
@@ -66,7 +67,7 @@ export default async function handler(req) {
     if (req.method !== "POST") {
         const keyCount = String(process.env.GEMINI_API_KEY || "")
             .split(/[\n,;]+/).map(k => k.trim()).filter(Boolean).length;
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2.1 (sin1)", keyCount }, 200);
+        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2.2 (sin1)", keyCount }, 200);
     }
 
     let body = {};
@@ -146,6 +147,8 @@ export default async function handler(req) {
 
     const maxKeysToTry = Math.min(keys.length, 6);
     const startIdx = Math.floor(Math.random() * keys.length);
+    const reqStart = Date.now();
+    const maxTotalMs = taskType === "deep_reasoning" ? 36000 : 32000;
 
     // ========================================================================
     // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> CHỐNG 504)
@@ -153,7 +156,7 @@ export default async function handler(req) {
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = taskType === "deep_reasoning" ? 26000 : (hasImages ? 22000 : 12000);
+        const attemptTimeoutMs = taskType === "deep_reasoning" ? 24000 : (hasImages ? 20000 : 15000);
 
         const stream = new ReadableStream({
             async start(controller) {
@@ -167,6 +170,8 @@ export default async function handler(req) {
 
                 for (const model of models) {
                     if (succeeded) break;
+                    if (maxTotalMs - (Date.now() - reqStart) < 4000) break;
+
                     const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
                     const reqPayload = {
                         contents: [{ role: "user", parts: userParts }],
@@ -178,20 +183,29 @@ export default async function handler(req) {
 
                     let tried = 0;
                     for (let offset = 0; offset < keys.length && tried < maxKeysToTry; offset++) {
+                        const remainingMs = maxTotalMs - (Date.now() - reqStart);
+                        if (remainingMs < 4000) break;
+
                         const apiKey = keys[(startIdx + offset) % keys.length];
                         const pairId = `${apiKey.slice(-6)}_${model}`;
                         if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
                         tried++;
 
+                        const curTimeoutMs = Math.min(attemptTimeoutMs, remainingMs);
                         controller.enqueue(encoder.encode(`: trying ${model}\n\n`));
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
+                        const sseCtrl = new AbortController();
+                        const sseTimer = setTimeout(() => sseCtrl.abort(), curTimeoutMs);
+                        let emittedAny = false;
+
                         try {
-                            const apiRes = await fetchWithTimeout(endpoint, {
+                            const apiRes = await fetch(endpoint, {
                                 method: "POST",
                                 headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify(reqPayload)
-                            }, attemptTimeoutMs);
+                                body: JSON.stringify(reqPayload),
+                                signal: sseCtrl.signal
+                            });
 
                             if (apiRes.status === 429) {
                                 cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
@@ -225,7 +239,6 @@ export default async function handler(req) {
 
                             const reader = apiRes.body.getReader();
                             let buf = "";
-                            let emittedAny = false;
 
                             while (true) {
                                 const { done, value } = await reader.read();
@@ -249,6 +262,7 @@ export default async function handler(req) {
                                             .join("");
                                         if (text) {
                                             if (!emittedAny) {
+                                                clearTimeout(sseTimer);
                                                 sendEvent({ model });
                                             }
                                             emittedAny = true;
@@ -267,9 +281,19 @@ export default async function handler(req) {
                             }
                             lastError = `Luồng rỗng từ ${model}`;
                         } catch (err) {
-                            lastError = err.name === "AbortError"
-                                ? `Model ${model} chậm quá ${Math.round(attemptTimeoutMs / 1000)}s`
-                                : (err.message || "Lỗi mạng AI.");
+                            if (emittedAny) {
+                                sendEvent({ truncated: true });
+                                succeeded = true;
+                                break;
+                            }
+                            if (err.name === "AbortError") {
+                                cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
+                                lastError = `Model ${model} chậm quá ${Math.round(curTimeoutMs / 1000)}s`;
+                                break;
+                            }
+                            lastError = err.message || "Lỗi mạng AI.";
+                        } finally {
+                            clearTimeout(sseTimer);
                         }
                     }
                 }
@@ -289,11 +313,13 @@ export default async function handler(req) {
     // NHÁNH 2: JSON TRỌN GÓI (CHO APP CŨ, ADMIN, ARENA, CRITIC & SAFARI iOS 12)
     // ========================================================================
     const dynamicTimeoutMs = taskType === "deep_reasoning"
-        ? 26000
-        : (taskType === "fast_json" ? 12000 : (hasImages ? 22000 : 16000));
+        ? 24000
+        : (taskType === "fast_json" ? 12000 : (hasImages ? 22000 : 15000));
     let lastError = "Tất cả API Key AI đều đang bận.";
 
     for (const model of models) {
+        if (maxTotalMs - (Date.now() - reqStart) < 4000) break;
+
         const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
         const reqPayload = {
             contents: [{ role: "user", parts: userParts }],
@@ -305,18 +331,22 @@ export default async function handler(req) {
 
         let tried = 0;
         for (let offset = 0; offset < keys.length && tried < maxKeysToTry; offset++) {
+            const remainingMs = maxTotalMs - (Date.now() - reqStart);
+            if (remainingMs < 4000) break;
+
             const apiKey = keys[(startIdx + offset) % keys.length];
             const pairId = `${apiKey.slice(-6)}_${model}`;
             if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
             tried++;
 
+            const curTimeoutMs = Math.min(dynamicTimeoutMs, remainingMs);
             const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
             try {
                 const apiRes = await fetchWithTimeout(endpoint, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(reqPayload)
-                }, dynamicTimeoutMs);
+                }, curTimeoutMs);
 
                 if (apiRes.status === 429) {
                     cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
@@ -368,9 +398,12 @@ export default async function handler(req) {
                 }
                 lastError = data?.error?.message || "Phản hồi AI rỗng.";
             } catch (err) {
-                lastError = err.name === "AbortError"
-                    ? `Quá thời gian chờ AI (${Math.round(dynamicTimeoutMs / 1000)}s - ${model}).`
-                    : (err.message || "Lỗi mạng AI.");
+                if (err.name === "AbortError") {
+                    cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
+                    lastError = `Quá thời gian chờ AI (${Math.round(curTimeoutMs / 1000)}s - ${model}).`;
+                    break;
+                }
+                lastError = err.message || "Lỗi mạng AI.";
             }
         }
     }
