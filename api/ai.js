@@ -1,6 +1,6 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.1 (SINGAPORE SIN1)
-// Kỹ thuật: Instant SSE Response (trả header trong 5ms -> 0% lỗi 504 Timeout)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2 (SINGAPORE SIN1)
+// Kỹ thuật: Instant SSE Response (trả header trong 5ms -> chống 504 Timeout)
 //           + Smart 3-Tier Routing (6-Key Pool) + Deep Reasoning + Vision OCR
 // ============================================================================
 
@@ -29,6 +29,7 @@ const SSE_HEADERS = {
 
 const cooldownMap = new Map();
 const COOLDOWN_MS = 10 * 60 * 1000;
+const NOT_FOUND_COOLDOWN_MS = 30 * 60 * 1000;
 
 function jsonResponse(obj, status = 200) {
     return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
@@ -50,7 +51,7 @@ function buildGenerationConfig(model, taskType, temperature, maxOutputTokens) {
     if (model.indexOf("2.5") !== -1) {
         const isPro = model.indexOf("pro") !== -1;
         const budget = taskType === "deep_reasoning"
-            ? 2048
+            ? (isPro ? 4096 : 2048)
             : (taskType === "fast_json" ? (isPro ? 1024 : 0) : (isPro ? 1024 : 512));
         generationConfig.thinkingConfig = { thinkingBudget: budget };
     }
@@ -63,7 +64,7 @@ export default async function handler(req) {
     }
 
     if (req.method !== "POST") {
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.1 (sin1)" }, 200);
+        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2 (sin1)" }, 200);
     }
 
     let body = {};
@@ -86,7 +87,7 @@ export default async function handler(req) {
     }
 
     const now = Date.now();
-    if (cooldownMap.size > 50) {
+    if (cooldownMap.size > 80) {
         for (const [k, exp] of cooldownMap.entries()) {
             if (exp <= now) cooldownMap.delete(k);
         }
@@ -94,14 +95,17 @@ export default async function handler(req) {
 
     const wantStream = body.stream === true;
     const taskType = String(body.taskType || "heavy_author");
-    const preferredModel = String(process.env.GEMINI_MODEL || "").trim();
-    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-2.5-pro").trim();
+    const envPreferred = String(process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
+    const clientPreferred = String(body.preferredModel || "").trim();
+    const preferredModel = clientPreferred || envPreferred || "gemini-3.8-flash";
+    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.1-pro-preview").trim();
 
+    // Phân tầng 3 cấp chuẩn danh sách 50 model thực tế trên tài khoản
     const rawModels = taskType === "deep_reasoning"
-        ? [reasoningModel, "gemini-2.5-flash", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
+        ? [reasoningModel, "gemini-3.1-pro-preview", "gemini-2.5-pro", preferredModel, "gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash"]
         : (taskType === "fast_json"
-            ? ["gemini-3.5-flash-lite", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
-            : [preferredModel, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]);
+            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", preferredModel, "gemini-3.8-flash"]
+            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]);
 
     const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
@@ -142,12 +146,12 @@ export default async function handler(req) {
     const startIdx = Math.floor(Math.random() * keys.length);
 
     // ========================================================================
-    // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> KHÔNG BAO GIỜ 504)
+    // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> CHỐNG 504)
     // ========================================================================
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = taskType === "deep_reasoning" ? 26000 : (hasImages ? 22000 : 10000);
+        const attemptTimeoutMs = taskType === "deep_reasoning" ? 26000 : (hasImages ? 22000 : 12000);
 
         const stream = new ReadableStream({
             async start(controller) {
@@ -192,14 +196,23 @@ export default async function handler(req) {
                                 lastError = `Key giới hạn 429 (${model})`;
                                 continue;
                             }
-                            if (apiRes.status === 404 || apiRes.status === 503) {
-                                lastError = `Model ${model} không khả dụng (${apiRes.status})`;
+                            if (apiRes.status === 404) {
+                                // Key cụ thể chưa được mở model này -> thử tiếp key khác trong pool trước khi bỏ model
+                                cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                lastError = `Model ${model} không mở trên key này (404)`;
+                                continue;
+                            }
+                            if (apiRes.status === 503) {
+                                lastError = `Model ${model} đang quá tải (503)`;
                                 break;
                             }
                             if (apiRes.status === 400) {
                                 const errData = await apiRes.json().catch(() => ({}));
                                 lastError = errData?.error?.message || "HTTP 400";
-                                if (/API_KEY|key not valid/i.test(lastError)) continue;
+                                if (/API_KEY|key not valid|permission/i.test(lastError)) {
+                                    cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                    continue;
+                                }
                                 break;
                             }
                             if (!apiRes.ok || !apiRes.body) {
@@ -307,8 +320,13 @@ export default async function handler(req) {
                     lastError = `Key giới hạn 429 (${model})`;
                     continue;
                 }
-                if (apiRes.status === 404 || apiRes.status === 503) {
-                    lastError = `Model ${model} tạm không khả dụng (${apiRes.status})`;
+                if (apiRes.status === 404) {
+                    cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                    lastError = `Model ${model} không mở trên key này (404)`;
+                    continue;
+                }
+                if (apiRes.status === 503) {
+                    lastError = `Model ${model} tạm quá tải (503)`;
                     break;
                 }
                 if (apiRes.status === 400) {
@@ -318,7 +336,10 @@ export default async function handler(req) {
                     if (/location is not supported/i.test(errMsg)) {
                         return jsonResponse({ status: "error", code: "REGION_BLOCKED", error: errMsg }, 451);
                     }
-                    if (/API_KEY|key not valid/i.test(errMsg)) continue;
+                    if (/API_KEY|key not valid|permission/i.test(errMsg)) {
+                        cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                        continue;
+                    }
                     break;
                 }
 
