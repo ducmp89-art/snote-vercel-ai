@@ -81,11 +81,15 @@ export default async function handler(req) {
     const wantStream = body.stream === true;
     const taskType = String(body.taskType || "heavy_author");
     const preferredModel = String(process.env.GEMINI_MODEL || "").trim();
+    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-2.5-pro").trim();
 
-    const rawModels = taskType === "fast_json"
+    const rawModels = taskType === "deep_reasoning"
+    ? [reasoningModel, "gemini-2.5-flash", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
+    : (taskType === "fast_json"
         ? ["gemini-3.5-flash-lite", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
-        : [preferredModel, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
-    const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+        : [preferredModel, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]);
+
+const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
     const sysInstruction = String(body.systemInstruction || "");
     const temperature = typeof body.temperature === "number" ? body.temperature : 0.35;
@@ -120,7 +124,7 @@ export default async function handler(req) {
         });
     }
 
-    const maxKeysToTry = Math.min(keys.length, 2);
+    const maxKeysToTry = Math.min(keys.length, 3);
     const startIdx = Math.floor(Math.random() * keys.length);
 
     // ========================================================================
@@ -129,7 +133,7 @@ export default async function handler(req) {
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = taskType === "deep_reasoning" ? 24000 : (hasImages ? 22000 : 10000);
+        const attemptTimeoutMs = taskType === "deep_reasoning" ? 26000 : (hasImages ? 22000 : 10000);
 
         const stream = new ReadableStream({
             async start(controller) {
