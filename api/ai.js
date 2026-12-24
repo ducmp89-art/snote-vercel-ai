@@ -85,16 +85,14 @@ export default async function handler(req) {
     if (keys.length === 0) {
         return jsonResponse({ status: "error", error: "Chưa cấu hình GEMINI_API_KEY trên Vercel." }, 500);
     }
-    if (body.action === "diag") {
-        const testModels = [
-            "gemini-3.1-pro-preview", "gemini-pro-latest",
-            "gemini-3.8-flash", "gemini-3.6-flash",
-            "gemini-3-flash-preview", "gemini-flash-latest",
-            "gemini-3.1-flash-lite",
-            "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-helium",
-            "gemini-omni-1.2-flash",
-            "gemma-4-31b-it", "gemma-4-26b-a4b-it"
-        ];
+    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.8-flash").trim();
+
+    // Phân tầng 3 cấp chuẩn Free Tier thực tế (đã loại bỏ hoàn toàn model 404 và limit: 0)
+    const rawModels = taskType === "deep_reasoning"
+        ? [reasoningModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+        : (taskType === "fast_json"
+            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview", preferredModel]
+            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
         const kIdx = Math.max(0, Math.min(keys.length - 1, Number(body.keyIndex) || 0));
         const apiKey = keys[kIdx];
         const results = await Promise.all(testModels.map(async (m) => {
@@ -174,7 +172,7 @@ export default async function handler(req) {
         });
     }
 
-    const maxKeysToTry = Math.min(keys.length, 3);
+    const maxKeysToTry = Math.min(keys.length, 6);
     const startIdx = Math.floor(Math.random() * keys.length);
 
     // ========================================================================
