@@ -103,12 +103,12 @@ export default async function handler(req) {
     const preferredModel = clientPreferred || envPreferred || "gemini-3.8-flash";
     const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.8-flash").trim();
 
-    // Phân tầng 3 cấp chuẩn Free Tier thực tế (đã loại bỏ hoàn toàn model 404 và limit: 0)
+   // Phân tầng 3 cấp chuẩn Free Tier (ưu tiên 3-flash-preview, luôn giữ phao 3.5-flash-lite)
     const rawModels = taskType === "deep_reasoning"
-        ? [reasoningModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+        ? ["gemini-3-flash-preview", reasoningModel, "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
         : (taskType === "fast_json"
             ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview", preferredModel]
-            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+            : ["gemini-3-flash-preview", preferredModel, "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
 
     const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
@@ -145,10 +145,10 @@ export default async function handler(req) {
         });
     }
 
-    const maxKeysToTry = Math.min(keys.length, 6);
+    const maxKeysToTry = Math.min(keys.length, 3);
     const startIdx = Math.floor(Math.random() * keys.length);
     const reqStart = Date.now();
-    const maxTotalMs = taskType === "deep_reasoning" ? 36000 : 32000;
+    const maxTotalMs = taskType === "deep_reasoning" ? 38000 : 36000;
 
     // ========================================================================
     // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> CHỐNG 504)
@@ -156,7 +156,7 @@ export default async function handler(req) {
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = taskType === "deep_reasoning" ? 24000 : (hasImages ? 20000 : 15000);
+        const attemptTimeoutMs = taskType === "deep_reasoning" ? 24000 : (hasImages ? 20000 : 18000);
 
         const stream = new ReadableStream({
             async start(controller) {
@@ -170,7 +170,9 @@ export default async function handler(req) {
 
                 for (const model of models) {
                     if (succeeded) break;
-                    if (maxTotalMs - (Date.now() - reqStart) < 4000) break;
+                    const remBefore = maxTotalMs - (Date.now() - reqStart);
+                    if (remBefore < 4000) break;
+                    if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 22000) continue;
 
                     const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
                     const reqPayload = {
@@ -318,7 +320,9 @@ export default async function handler(req) {
     let lastError = "Tất cả API Key AI đều đang bận.";
 
     for (const model of models) {
-        if (maxTotalMs - (Date.now() - reqStart) < 4000) break;
+        const remBefore = maxTotalMs - (Date.now() - reqStart);
+        if (remBefore < 4000) break;
+        if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 22000) continue;
 
         const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
         const reqPayload = {
