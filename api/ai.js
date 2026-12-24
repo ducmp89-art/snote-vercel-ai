@@ -1,7 +1,7 @@
 // ============================================================================
 // EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.1 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE Response (trả header trong 5ms -> 0% lỗi 504 Timeout)
-//           + Fail-Fast 10s/lần thử + Smart Tiering + Vision OCR
+//           + Smart 3-Tier Routing (6-Key Pool) + Deep Reasoning + Vision OCR
 // ============================================================================
 
 export const config = {
@@ -12,7 +12,8 @@ export const config = {
 const BASE_CORS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization"
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Expose-Headers": "X-AI-Model"
 };
 
 const JSON_HEADERS = {
@@ -43,6 +44,19 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     }
 }
 
+function buildGenerationConfig(model, taskType, temperature, maxOutputTokens) {
+    const generationConfig = { temperature, maxOutputTokens };
+    // CHỈ gắn thinkingConfig cho dòng 2.5 (tránh HTTP 400 ở dòng 3.x và tránh budget=0 trên 2.5-pro)
+    if (model.indexOf("2.5") !== -1) {
+        const isPro = model.indexOf("pro") !== -1;
+        const budget = taskType === "deep_reasoning"
+            ? 2048
+            : (taskType === "fast_json" ? (isPro ? 1024 : 0) : (isPro ? 1024 : 512));
+        generationConfig.thinkingConfig = { thinkingBudget: budget };
+    }
+    return generationConfig;
+}
+
 export default async function handler(req) {
     if (req.method === "OPTIONS") {
         return new Response(null, { status: 204, headers: BASE_CORS });
@@ -53,12 +67,12 @@ export default async function handler(req) {
     }
 
     let body = {};
- try {
-     const rawBodyText = await req.text();
-     body = rawBodyText ? JSON.parse(rawBodyText) : {};
- } catch (e) {
-     return jsonResponse({ status: "error", error: "Dữ liệu JSON không hợp lệ." }, 400);
- }
+    try {
+        const rawBodyText = await req.text();
+        body = rawBodyText ? JSON.parse(rawBodyText) : {};
+    } catch (e) {
+        return jsonResponse({ status: "error", error: "Dữ liệu JSON không hợp lệ." }, 400);
+    }
 
     const promptText = String(body.prompt || "").trim();
     if (!promptText) {
@@ -84,12 +98,12 @@ export default async function handler(req) {
     const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-2.5-pro").trim();
 
     const rawModels = taskType === "deep_reasoning"
-    ? [reasoningModel, "gemini-2.5-flash", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
-    : (taskType === "fast_json"
-        ? ["gemini-3.5-flash-lite", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
-        : [preferredModel, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]);
+        ? [reasoningModel, "gemini-2.5-flash", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
+        : (taskType === "fast_json"
+            ? ["gemini-3.5-flash-lite", preferredModel, "gemini-3.8-flash", "gemini-3.6-flash"]
+            : [preferredModel, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]);
 
-const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+    const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
     const sysInstruction = String(body.systemInstruction || "");
     const temperature = typeof body.temperature === "number" ? body.temperature : 0.35;
@@ -140,7 +154,6 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
                 const sendEvent = (obj) => {
                     controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
                 };
-                // Gửi comment mở luồng ngay lập tức để Vercel chốt HTTP 200 + CORS
                 controller.enqueue(encoder.encode(": connected\n\n"));
 
                 let lastError = "Tất cả API Key AI đều đang bận.";
@@ -148,11 +161,7 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
                 for (const model of models) {
                     if (succeeded) break;
-                    const generationConfig = { temperature, maxOutputTokens };
-                    if (model.indexOf("2.5") !== -1 || model.indexOf("3.") !== -1) {
-                        const budget = taskType === "fast_json" ? 0 : (taskType === "deep_reasoning" ? 2048 : 512);
-                        generationConfig.thinkingConfig = { thinkingBudget: budget };
-                    }
+                    const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
                     const reqPayload = {
                         contents: [{ role: "user", parts: userParts }],
                         generationConfig
@@ -168,7 +177,7 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
                         if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
                         tried++;
 
-                        controller.enqueue(encoder.encode(": trying\n\n"));
+                        controller.enqueue(encoder.encode(`: trying ${model}\n\n`));
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
                         try {
@@ -198,7 +207,6 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
                                 continue;
                             }
 
-                            // Đọc luồng từ Gemini và đẩy thẳng từng mảnh chữ về trình duyệt
                             const reader = apiRes.body.getReader();
                             let buf = "";
                             let emittedAny = false;
@@ -224,6 +232,9 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
                                             .map(p => p.text)
                                             .join("");
                                         if (text) {
+                                            if (!emittedAny) {
+                                                sendEvent({ metaModel: model });
+                                            }
                                             emittedAny = true;
                                             sendEvent({ text });
                                         }
@@ -259,17 +270,15 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
     }
 
     // ========================================================================
-    // NHÁNH 2: JSON TRỌN GÓI (CHO APP CŨ, ADMIN, ARENA & SAFARI iOS 12)
+    // NHÁNH 2: JSON TRỌN GÓI (CHO APP CŨ, ADMIN, ARENA, CRITIC & SAFARI iOS 12)
     // ========================================================================
-    const dynamicTimeoutMs = taskType === "fast_json" ? 12000 : (hasImages ? 18000 : 16000);
+    const dynamicTimeoutMs = taskType === "deep_reasoning"
+        ? 26000
+        : (taskType === "fast_json" ? 12000 : (hasImages ? 22000 : 16000));
     let lastError = "Tất cả API Key AI đều đang bận.";
 
     for (const model of models) {
-        const generationConfig = { temperature, maxOutputTokens };
-        if (model.indexOf("2.5") !== -1 || model.indexOf("3.") !== -1) {
-            const budget = taskType === "fast_json" ? 0 : (taskType === "deep_reasoning" ? 2048 : 512);
-            generationConfig.thinkingConfig = { thinkingBudget: budget };
-        }
+        const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
         const reqPayload = {
             contents: [{ role: "user", parts: userParts }],
             generationConfig
@@ -334,7 +343,7 @@ const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
                 lastError = data?.error?.message || "Phản hồi AI rỗng.";
             } catch (err) {
                 lastError = err.name === "AbortError"
-                    ? `Quá thời gian chờ AI (${Math.round(dynamicTimeoutMs / 1000)}s).`
+                    ? `Quá thời gian chờ AI (${Math.round(dynamicTimeoutMs / 1000)}s - ${model}).`
                     : (err.message || "Lỗi mạng AI.");
             }
         }
