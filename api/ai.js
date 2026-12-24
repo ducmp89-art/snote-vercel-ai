@@ -1,7 +1,7 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2 (SINGAPORE SIN1)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2.1 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE Response (trả header trong 5ms -> chống 504 Timeout)
-//           + Smart 3-Tier Routing (6-Key Pool) + Deep Reasoning + Vision OCR
+//           + Smart 3-Tier Free-Tier Routing (loại bỏ model 404 & limit: 0)
 // ============================================================================
 
 export const config = {
@@ -64,7 +64,9 @@ export default async function handler(req) {
     }
 
     if (req.method !== "POST") {
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2 (sin1)" }, 200);
+        const keyCount = String(process.env.GEMINI_API_KEY || "")
+            .split(/[\n,;]+/).map(k => k.trim()).filter(Boolean).length;
+        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2.1 (sin1)", keyCount }, 200);
     }
 
     let body = {};
@@ -85,36 +87,6 @@ export default async function handler(req) {
     if (keys.length === 0) {
         return jsonResponse({ status: "error", error: "Chưa cấu hình GEMINI_API_KEY trên Vercel." }, 500);
     }
-    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.8-flash").trim();
-
-    // Phân tầng 3 cấp chuẩn Free Tier thực tế (đã loại bỏ hoàn toàn model 404 và limit: 0)
-    const rawModels = taskType === "deep_reasoning"
-        ? [reasoningModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
-        : (taskType === "fast_json"
-            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview", preferredModel]
-            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
-        const kIdx = Math.max(0, Math.min(keys.length - 1, Number(body.keyIndex) || 0));
-        const apiKey = keys[kIdx];
-        const results = await Promise.all(testModels.map(async (m) => {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`;
-            try {
-                const r = await fetchWithTimeout(url, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        contents: [{ role: "user", parts: [{ text: "1+1=?" }] }],
-                        generationConfig: { maxOutputTokens: 256, temperature: 0 }
-                    })
-                }, 8000);
-                if (r.ok) return { model: m, status: 200, ok: true };
-                const d = await r.json().catch(() => ({}));
-                return { model: m, status: r.status, ok: false, error: String(d?.error?.message || r.statusText).slice(0, 500) };
-            } catch (e) {
-                return { model: m, status: 0, ok: false, error: e.name === "AbortError" ? "Timeout 8s" : e.message };
-            }
-        }));
-        return jsonResponse({ status: "ok", keyCount: keys.length, testedKeyIndex: kIdx, results }, 200);
-    }
 
     const now = Date.now();
     if (cooldownMap.size > 80) {
@@ -128,14 +100,14 @@ export default async function handler(req) {
     const envPreferred = String(process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
     const clientPreferred = String(body.preferredModel || "").trim();
     const preferredModel = clientPreferred || envPreferred || "gemini-3.8-flash";
-    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.1-pro-preview").trim();
+    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.8-flash").trim();
 
-    // Phân tầng 3 cấp chuẩn danh sách 50 model thực tế trên tài khoản
+    // Phân tầng 3 cấp chuẩn Free Tier thực tế (đã loại bỏ hoàn toàn model 404 và limit: 0)
     const rawModels = taskType === "deep_reasoning"
-        ? [reasoningModel, "gemini-3.1-pro-preview", "gemini-2.5-pro", preferredModel, "gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.5-flash"]
+        ? [reasoningModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
         : (taskType === "fast_json"
-            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", preferredModel, "gemini-3.8-flash"]
-            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]);
+            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview", preferredModel]
+            : [preferredModel, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
 
     const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
@@ -223,11 +195,12 @@ export default async function handler(req) {
 
                             if (apiRes.status === 429) {
                                 cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
-                                lastError = `Key giới hạn 429 (${model})`;
+                                const e429 = await apiRes.json().catch(() => ({}));
+                                const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
+                                lastError = `429 (${model}, pool=${keys.length})${msg429}`;
                                 continue;
                             }
                             if (apiRes.status === 404) {
-                                // Key cụ thể chưa được mở model này -> thử tiếp key khác trong pool trước khi bỏ model
                                 cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
                                 lastError = `Model ${model} không mở trên key này (404)`;
                                 continue;
@@ -347,7 +320,9 @@ export default async function handler(req) {
 
                 if (apiRes.status === 429) {
                     cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
-                    lastError = `Key giới hạn 429 (${model})`;
+                    const e429 = await apiRes.json().catch(() => ({}));
+                    const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
+                    lastError = `429 (${model}, pool=${keys.length})${msg429}`;
                     continue;
                 }
                 if (apiRes.status === 404) {
