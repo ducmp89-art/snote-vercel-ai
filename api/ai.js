@@ -233,7 +233,7 @@ export default async function handler(req) {
                                             .join("");
                                         if (text) {
                                             if (!emittedAny) {
-                                                sendEvent({ metaModel: model });
+                                                sendEvent({ model });
                                             }
                                             emittedAny = true;
                                             sendEvent({ text });
