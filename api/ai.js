@@ -85,6 +85,34 @@ export default async function handler(req) {
     if (keys.length === 0) {
         return jsonResponse({ status: "error", error: "Chưa cấu hình GEMINI_API_KEY trên Vercel." }, 500);
     }
+    if (body.action === "diag") {
+        const testModels = [
+            "gemini-3.1-pro-preview", "gemini-2.5-pro",
+            "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
+            "gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"
+        ];
+        const kIdx = Math.max(0, Math.min(keys.length - 1, Number(body.keyIndex) || 0));
+        const apiKey = keys[kIdx];
+        const results = await Promise.all(testModels.map(async (m) => {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`;
+            try {
+                const r = await fetchWithTimeout(url, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        contents: [{ role: "user", parts: [{ text: "1+1=?" }] }],
+                        generationConfig: { maxOutputTokens: 256, temperature: 0 }
+                    })
+                }, 8000);
+                if (r.ok) return { model: m, status: 200, ok: true };
+                const d = await r.json().catch(() => ({}));
+                return { model: m, status: r.status, ok: false, error: String(d?.error?.message || r.statusText).slice(0, 140) };
+            } catch (e) {
+                return { model: m, status: 0, ok: false, error: e.name === "AbortError" ? "Timeout 8s" : e.message };
+            }
+        }));
+        return jsonResponse({ status: "ok", keyCount: keys.length, testedKeyIndex: kIdx, results }, 200);
+    }
 
     const now = Date.now();
     if (cooldownMap.size > 80) {
