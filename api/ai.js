@@ -145,10 +145,11 @@ export default async function handler(req) {
         });
     }
 
-    const maxKeysToTry = Math.min(keys.length, 3);
+    const maxKeysToTry = Math.min(keys.length, 6);
     const startIdx = Math.floor(Math.random() * keys.length);
     const reqStart = Date.now();
     const maxTotalMs = taskType === "deep_reasoning" ? 38000 : 36000;
+    const trace = [];
 
     // ========================================================================
     // NHÁNH 1: STREAMING SSE TỨC THÌ (TRẢ HEADER TRONG 5ms -> CHỐNG 504)
@@ -188,11 +189,14 @@ export default async function handler(req) {
                         const remainingMs = maxTotalMs - (Date.now() - reqStart);
                         if (remainingMs < 4000) break;
 
-                        const apiKey = keys[(startIdx + offset) % keys.length];
+                        const keyIdx = (startIdx + offset) % keys.length;
+                        const apiKey = keys[keyIdx];
+                        const keyTag = "k" + (keyIdx + 1);
                         const pairId = `${apiKey.slice(-6)}_${model}`;
                         if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
                         tried++;
 
+                        const tAttempt = Date.now();
                         const curTimeoutMs = Math.min(attemptTimeoutMs, remainingMs);
                         controller.enqueue(encoder.encode(`: trying ${model}\n\n`));
                         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
@@ -210,6 +214,7 @@ export default async function handler(req) {
                             });
 
                             if (apiRes.status === 429) {
+                                trace.push({ m: model, k: keyTag, s: 429, ms: Date.now() - tAttempt });
                                 cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
                                 const e429 = await apiRes.json().catch(() => ({}));
                                 const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
@@ -217,15 +222,18 @@ export default async function handler(req) {
                                 continue;
                             }
                             if (apiRes.status === 404) {
+                                trace.push({ m: model, k: keyTag, s: 404, ms: Date.now() - tAttempt });
                                 cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
                                 lastError = `Model ${model} không mở trên key này (404)`;
                                 continue;
                             }
                             if (apiRes.status === 503) {
+                                trace.push({ m: model, k: keyTag, s: 503, ms: Date.now() - tAttempt });
                                 lastError = `Model ${model} đang quá tải (503)`;
                                 break;
                             }
                             if (apiRes.status === 400) {
+                                trace.push({ m: model, k: keyTag, s: 400, ms: Date.now() - tAttempt });
                                 const errData = await apiRes.json().catch(() => ({}));
                                 lastError = errData?.error?.message || "HTTP 400";
                                 if (/API_KEY|key not valid|permission/i.test(lastError)) {
@@ -235,6 +243,7 @@ export default async function handler(req) {
                                 break;
                             }
                             if (!apiRes.ok || !apiRes.body) {
+                                trace.push({ m: model, k: keyTag, s: apiRes.status, ms: Date.now() - tAttempt });
                                 lastError = `HTTP ${apiRes.status} (${model})`;
                                 continue;
                             }
@@ -265,7 +274,8 @@ export default async function handler(req) {
                                         if (text) {
                                             if (!emittedAny) {
                                                 clearTimeout(sseTimer);
-                                                sendEvent({ model });
+                                                trace.push({ m: model, k: keyTag, s: "OK", ms: Date.now() - tAttempt });
+                                                sendEvent({ model, trace });
                                             }
                                             emittedAny = true;
                                             sendEvent({ text });
@@ -281,6 +291,7 @@ export default async function handler(req) {
                                 succeeded = true;
                                 break;
                             }
+                            trace.push({ m: model, k: keyTag, s: "EMPTY", ms: Date.now() - tAttempt });
                             lastError = `Luồng rỗng từ ${model}`;
                         } catch (err) {
                             if (emittedAny) {
@@ -289,10 +300,12 @@ export default async function handler(req) {
                                 break;
                             }
                             if (err.name === "AbortError") {
+                                trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
                                 cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
                                 lastError = `Model ${model} chậm quá ${Math.round(curTimeoutMs / 1000)}s`;
                                 break;
                             }
+                            trace.push({ m: model, k: keyTag, s: "ERR", ms: Date.now() - tAttempt });
                             lastError = err.message || "Lỗi mạng AI.";
                         } finally {
                             clearTimeout(sseTimer);
@@ -301,7 +314,7 @@ export default async function handler(req) {
                 }
 
                 if (!succeeded) {
-                    sendEvent({ error: lastError });
+                    sendEvent({ error: lastError, trace });
                 }
                 controller.enqueue(encoder.encode("data: [DONE]\n\n"));
                 controller.close();
@@ -338,11 +351,14 @@ export default async function handler(req) {
             const remainingMs = maxTotalMs - (Date.now() - reqStart);
             if (remainingMs < 4000) break;
 
-            const apiKey = keys[(startIdx + offset) % keys.length];
+            const keyIdx = (startIdx + offset) % keys.length;
+            const apiKey = keys[keyIdx];
+            const keyTag = "k" + (keyIdx + 1);
             const pairId = `${apiKey.slice(-6)}_${model}`;
             if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
             tried++;
 
+            const tAttempt = Date.now();
             const curTimeoutMs = Math.min(dynamicTimeoutMs, remainingMs);
             const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
             try {
@@ -353,6 +369,7 @@ export default async function handler(req) {
                 }, curTimeoutMs);
 
                 if (apiRes.status === 429) {
+                    trace.push({ m: model, k: keyTag, s: 429, ms: Date.now() - tAttempt });
                     cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
                     const e429 = await apiRes.json().catch(() => ({}));
                     const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
@@ -360,20 +377,23 @@ export default async function handler(req) {
                     continue;
                 }
                 if (apiRes.status === 404) {
+                    trace.push({ m: model, k: keyTag, s: 404, ms: Date.now() - tAttempt });
                     cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
                     lastError = `Model ${model} không mở trên key này (404)`;
                     continue;
                 }
                 if (apiRes.status === 503) {
+                    trace.push({ m: model, k: keyTag, s: 503, ms: Date.now() - tAttempt });
                     lastError = `Model ${model} tạm quá tải (503)`;
                     break;
                 }
                 if (apiRes.status === 400) {
+                    trace.push({ m: model, k: keyTag, s: 400, ms: Date.now() - tAttempt });
                     const data = await apiRes.json().catch(() => ({}));
                     const errMsg = data?.error?.message || "HTTP 400";
                     lastError = errMsg;
                     if (/location is not supported/i.test(errMsg)) {
-                        return jsonResponse({ status: "error", code: "REGION_BLOCKED", error: errMsg }, 451);
+                        return jsonResponse({ status: "error", code: "REGION_BLOCKED", error: errMsg, trace }, 451);
                     }
                     if (/API_KEY|key not valid|permission/i.test(errMsg)) {
                         cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
@@ -392,25 +412,30 @@ export default async function handler(req) {
                     .trim();
 
                 if (text) {
+                    trace.push({ m: model, k: keyTag, s: "OK", ms: Date.now() - tAttempt });
                     return jsonResponse({
                         status: "success",
                         text,
                         model,
                         truncated: candidate?.finishReason === "MAX_TOKENS",
-                        source: "vercel-edge-sin1"
+                        source: "vercel-edge-sin1",
+                        trace
                     }, 200);
                 }
+                trace.push({ m: model, k: keyTag, s: "EMPTY", ms: Date.now() - tAttempt });
                 lastError = data?.error?.message || "Phản hồi AI rỗng.";
             } catch (err) {
                 if (err.name === "AbortError") {
+                    trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
                     cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
                     lastError = `Quá thời gian chờ AI (${Math.round(curTimeoutMs / 1000)}s - ${model}).`;
                     break;
                 }
+                trace.push({ m: model, k: keyTag, s: "ERR", ms: Date.now() - tAttempt });
                 lastError = err.message || "Lỗi mạng AI.";
             }
         }
     }
 
-    return jsonResponse({ status: "error", code: "NODE_EXHAUSTED", error: lastError }, 502);
+    return jsonResponse({ status: "error", code: "NODE_EXHAUSTED", error: lastError, trace }, 502);
 }
