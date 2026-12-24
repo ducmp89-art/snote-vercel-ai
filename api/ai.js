@@ -98,18 +98,16 @@ export default async function handler(req) {
 
     const wantStream = body.stream === true;
     const taskType = String(body.taskType || "heavy_author");
-    const envPreferred = String(process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
     const clientPreferred = String(body.preferredModel || "").trim();
-    const preferredModel = clientPreferred || envPreferred || "gemini-3.8-flash";
-    const reasoningModel = String(process.env.GEMINI_REASONING_MODEL || "gemini-3.8-flash").trim();
 
-   // Phân tầng 3 cấp chuẩn Free Tier (ưu tiên 3-flash-preview, luôn giữ phao 3.5-flash-lite)
-    const rawModels = taskType === "deep_reasoning"
-        ? ["gemini-3-flash-preview", reasoningModel, "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    // Phân tầng 3 cấp chuẩn Free Tier (bỏ 3.7-flash & 3.5-flash đã khai tử; giữ 3.8-flash làm dự phòng)
+    const baseModels = taskType === "deep_reasoning"
+        ? ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
         : (taskType === "fast_json"
-            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview", preferredModel]
-            : ["gemini-3-flash-preview", preferredModel, "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+            ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+            : ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
 
+    const rawModels = clientPreferred ? [clientPreferred, ...baseModels] : baseModels;
     const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
     const sysInstruction = String(body.systemInstruction || "");
