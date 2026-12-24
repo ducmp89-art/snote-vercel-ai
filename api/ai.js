@@ -129,7 +129,7 @@ export default async function handler(req) {
     if (wantStream) {
         const encoder = new TextEncoder();
         const decoder = new TextDecoder("utf-8");
-        const attemptTimeoutMs = hasImages ? 22000 : 10000;
+        const attemptTimeoutMs = (hasImages || taskType === "deep_reasoning") ? 20000 : 10000;
 
         const stream = new ReadableStream({
             async start(controller) {
@@ -146,7 +146,7 @@ export default async function handler(req) {
                     if (succeeded) break;
                     const generationConfig = { temperature, maxOutputTokens };
                     if (model.indexOf("2.5") !== -1) {
-                        generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : 512 };
+                        generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : (taskType === "deep_reasoning" ? 1024 : 512) };
                     }
                     const reqPayload = {
                         contents: [{ role: "user", parts: userParts }],
@@ -262,7 +262,7 @@ export default async function handler(req) {
     for (const model of models) {
         const generationConfig = { temperature, maxOutputTokens };
         if (model.indexOf("2.5") !== -1) {
-            generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : 512 };
+            generationConfig.thinkingConfig = { thinkingBudget: taskType === "fast_json" ? 0 : (taskType === "deep_reasoning" ? 1024 : 512) };
         }
         const reqPayload = {
             contents: [{ role: "user", parts: userParts }],
