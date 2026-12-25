@@ -1,8 +1,9 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.6 (SINGAPORE SIN1)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.7 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE (Nhánh 1) + Chunked JSON Heartbeat 5ms (Nhánh 2 -> chống 504)
-//           + Dynamic Reserve (Giữ 3/9 key cuối của gemini-3-flash-preview cho deep_reasoning & vision_ocr)
-//           + Dual-Lite Large Pool (gemini-3.5-flash-lite -> gemini-3.1-flash-lite = 9.000 RPD)
+//           + 2-Lane Clean Routing:
+//               - Priority Lane (deep_reasoning, vision_ocr, images): gemini-3-flash-preview -> 3.5-lite -> 3.1-lite
+//               - Large Pool Lane (heavy_author, fast_json): gemini-3.5-flash-lite -> 3.1-flash-lite -> 3-flash-preview
 //           + Smart 429 Cooldown Split (RPM 35s vs RPD 15m) + Thinking Token Floor (>=4096/6144)
 // ============================================================================
 
@@ -68,21 +69,6 @@ function getActiveCooldown(pairId, now) {
     return entry;
 }
 
-function getReserveThreshold(poolSize) {
-    if (poolSize <= 1) return 0;
-    if (poolSize <= 4) return 1;
-    return Math.min(3, Math.floor(poolSize / 3));
-}
-
-function countReadyKeys(keys, model, now) {
-    let ready = 0;
-    for (let i = 0; i < keys.length; i++) {
-        const pairId = `${keys[i].slice(-6)}_${model}`;
-        if (!getActiveCooldown(pairId, now)) ready++;
-    }
-    return ready;
-}
-
 function classify429Error(errObj) {
     const rawMsg = String(errObj?.error?.message || "");
     const rawDetails = errObj?.error?.details ? JSON.stringify(errObj.error.details) : "";
@@ -126,31 +112,16 @@ function buildPoolHealth(keys, modelsToCheck) {
     return health;
 }
 
-function resolveModelOrder(taskType, hasImages, clientPreferred, keys, now) {
-    const reserveThreshold = getReserveThreshold(keys.length);
-    const previewReady = countReadyKeys(keys, PRIMARY_STRONG_MODEL, now);
+function resolveModelOrder(taskType, hasImages, clientPreferred) {
     const isPriorityTask = (taskType === "deep_reasoning" || taskType === "vision_ocr" || hasImages);
-    let reserveTriggered = false;
-    let baseModels;
-
-    if (taskType === "fast_json") {
-        // Làn Lớn (9.000 RPD): ưu tiên 3.5-flash-lite -> 3.1-flash-lite -> dự phòng 3-flash-preview
-        baseModels = [LITE_POOL_MODELS[0], LITE_POOL_MODELS[1], PRIMARY_STRONG_MODEL];
-    } else if (isPriorityTask) {
-        // Làn Ưu Tiên: được quyền dùng đến key dự trữ cuối cùng của 3-flash-preview
-        baseModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
-    } else if (previewReady <= reserveThreshold && !clientPreferred) {
-        // Hồ Dự Trữ Động kích hoạt cho heavy_author: giữ <= 3 key cuối lại cho deep_reasoning & vision_ocr
-        reserveTriggered = true;
-        baseModels = [LITE_POOL_MODELS[0], LITE_POOL_MODELS[1], PRIMARY_STRONG_MODEL];
-    } else {
-        // Bể 3-flash-preview còn khỏe (>= 4/9 key): heavy_author vẫn hưởng độ chính xác cao nhất
-        baseModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
-    }
+    const baseModels = isPriorityTask
+        // Làn Ưu Tiên (180 RPD/ngày): dành riêng cho Giải sâu, Trọng tài AI & Chấm ảnh OCR
+        ? [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]]
+        // Làn Lớn (9.000 RPD/ngày): S-Note Lý thuyết, Vẽ hình [GEOM], Roadmap, Arena, fast_json
+        : [LITE_POOL_MODELS[0], LITE_POOL_MODELS[1], PRIMARY_STRONG_MODEL];
 
     const rawModels = clientPreferred ? [clientPreferred, ...baseModels] : baseModels;
-    const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
-    return { models, reserveTriggered, previewReady, reserveThreshold };
+    return rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 }
 
 function buildShuffledKeyOrder(length) {
@@ -226,12 +197,12 @@ function getModelAttemptPolicy(model, taskType, hasImages, poolSize) {
     const isLite = model.indexOf("lite") !== -1;
     if (isLite) {
         return {
-            timeoutMs: hasImages ? 18000 : (taskType === "fast_json" ? 12000 : 14000),
+            timeoutMs: taskType === "fast_json" ? 12000 : 18000,
             maxKeysToTry: Math.min(poolSize, 4)
         };
     }
     // gemini-3-flash-preview (hoặc model chủ lực do client chỉ định):
-    // Cần ~18.5s cho bài hình đường tròn phức tạp -> đặt 26s, quét tối đa 5 key/lượt tránh đốt cạn bể 9 key
+    // Cần ~18.5s cho bài suy luận/hình phức tạp -> đặt 26s, quét tối đa 5 key/lượt
     return {
         timeoutMs: 26000,
         maxKeysToTry: Math.min(poolSize, 5)
@@ -249,16 +220,13 @@ export default async function handler(req) {
     if (req.method !== "POST") {
         const allModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
         const poolHealth = buildPoolHealth(keys, allModels);
-        const reserveThreshold = getReserveThreshold(keys.length);
-        const previewReady = poolHealth[PRIMARY_STRONG_MODEL].ready;
         return jsonResponse({
             status: "ok",
-            service: "EduMaster Vercel Edge V4.6 (sin1)",
+            service: "EduMaster Vercel Edge V4.7 (sin1)",
             keyCount: keys.length,
-            reserveStatus: {
-                active: previewReady <= reserveThreshold,
-                previewReady,
-                reserveThreshold
+            lanes: {
+                priority: [PRIMARY_STRONG_MODEL, ...LITE_POOL_MODELS],
+                largePool: [...LITE_POOL_MODELS, PRIMARY_STRONG_MODEL]
             },
             poolHealth
         }, 200);
@@ -325,21 +293,11 @@ export default async function handler(req) {
         });
     }
 
-    const routing = resolveModelOrder(taskType, hasImages, clientPreferred, keys, now);
-    const models = routing.models;
+    const models = resolveModelOrder(taskType, hasImages, clientPreferred);
     const keyOrder = buildShuffledKeyOrder(keys.length);
     const reqStart = Date.now();
     const maxTotalMs = 45000;
     const trace = [];
-    if (routing.reserveTriggered) {
-        trace.push({
-            m: PRIMARY_STRONG_MODEL,
-            k: "reserve",
-            s: "RESERVED",
-            ready: routing.previewReady,
-            threshold: routing.reserveThreshold
-        });
-    }
     const clientSignal = req.signal || null;
 
     // ========================================================================
