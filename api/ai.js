@@ -1,9 +1,9 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.5 (SINGAPORE SIN1)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.6 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE (Nhánh 1) + Chunked JSON Heartbeat 5ms (Nhánh 2 -> chống 504)
-//           + Clean 2-Tier Models (gemini-3-flash-preview -> gemini-3.5-flash-lite)
-//           + Smart 429 Cooldown Split (RPM 35s vs RPD 15m) + Cooldown Trace & poolHealth
-//           + Thinking Token Floor (>=4096/6144 -> chống cụt JSON dòng 3.x)
+//           + Dynamic Reserve (Giữ 3/9 key cuối của gemini-3-flash-preview cho deep_reasoning & vision_ocr)
+//           + Dual-Lite Large Pool (gemini-3.5-flash-lite -> gemini-3.1-flash-lite = 9.000 RPD)
+//           + Smart 429 Cooldown Split (RPM 35s vs RPD 15m) + Thinking Token Floor (>=4096/6144)
 // ============================================================================
 
 export const config = {
@@ -37,6 +37,9 @@ const SSE_HEADERS = {
     "X-Accel-Buffering": "no"
 };
 
+const PRIMARY_STRONG_MODEL = "gemini-3-flash-preview";
+const LITE_POOL_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
 // Lưu { until: number, reason: "rpm" | "rpd" | "404" | "invalid" | "timeout" }
 const cooldownMap = new Map();
 const RPM_COOLDOWN_MS = 35 * 1000;
@@ -63,6 +66,21 @@ function getActiveCooldown(pairId, now) {
         return null;
     }
     return entry;
+}
+
+function getReserveThreshold(poolSize) {
+    if (poolSize <= 1) return 0;
+    if (poolSize <= 4) return 1;
+    return Math.min(3, Math.floor(poolSize / 3));
+}
+
+function countReadyKeys(keys, model, now) {
+    let ready = 0;
+    for (let i = 0; i < keys.length; i++) {
+        const pairId = `${keys[i].slice(-6)}_${model}`;
+        if (!getActiveCooldown(pairId, now)) ready++;
+    }
+    return ready;
 }
 
 function classify429Error(errObj) {
@@ -106,6 +124,33 @@ function buildPoolHealth(keys, modelsToCheck) {
         };
     }
     return health;
+}
+
+function resolveModelOrder(taskType, hasImages, clientPreferred, keys, now) {
+    const reserveThreshold = getReserveThreshold(keys.length);
+    const previewReady = countReadyKeys(keys, PRIMARY_STRONG_MODEL, now);
+    const isPriorityTask = (taskType === "deep_reasoning" || taskType === "vision_ocr" || hasImages);
+    let reserveTriggered = false;
+    let baseModels;
+
+    if (taskType === "fast_json") {
+        // Làn Lớn (9.000 RPD): ưu tiên 3.5-flash-lite -> 3.1-flash-lite -> dự phòng 3-flash-preview
+        baseModels = [LITE_POOL_MODELS[0], LITE_POOL_MODELS[1], PRIMARY_STRONG_MODEL];
+    } else if (isPriorityTask) {
+        // Làn Ưu Tiên: được quyền dùng đến key dự trữ cuối cùng của 3-flash-preview
+        baseModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
+    } else if (previewReady <= reserveThreshold && !clientPreferred) {
+        // Hồ Dự Trữ Động kích hoạt cho heavy_author: giữ <= 3 key cuối lại cho deep_reasoning & vision_ocr
+        reserveTriggered = true;
+        baseModels = [LITE_POOL_MODELS[0], LITE_POOL_MODELS[1], PRIMARY_STRONG_MODEL];
+    } else {
+        // Bể 3-flash-preview còn khỏe (>= 4/9 key): heavy_author vẫn hưởng độ chính xác cao nhất
+        baseModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
+    }
+
+    const rawModels = clientPreferred ? [clientPreferred, ...baseModels] : baseModels;
+    const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+    return { models, reserveTriggered, previewReady, reserveThreshold };
 }
 
 function buildShuffledKeyOrder(length) {
@@ -202,11 +247,19 @@ export default async function handler(req) {
     const keys = rawKeys.split(/[\n,;]+/).map(k => k.trim()).filter(Boolean);
 
     if (req.method !== "POST") {
-        const poolHealth = buildPoolHealth(keys, ["gemini-3-flash-preview", "gemini-3.5-flash-lite"]);
+        const allModels = [PRIMARY_STRONG_MODEL, LITE_POOL_MODELS[0], LITE_POOL_MODELS[1]];
+        const poolHealth = buildPoolHealth(keys, allModels);
+        const reserveThreshold = getReserveThreshold(keys.length);
+        const previewReady = poolHealth[PRIMARY_STRONG_MODEL].ready;
         return jsonResponse({
             status: "ok",
-            service: "EduMaster Vercel Edge V4.5 (sin1)",
+            service: "EduMaster Vercel Edge V4.6 (sin1)",
             keyCount: keys.length,
+            reserveStatus: {
+                active: previewReady <= reserveThreshold,
+                previewReady,
+                reserveThreshold
+            },
             poolHealth
         }, 200);
     }
@@ -229,7 +282,7 @@ export default async function handler(req) {
     }
 
     const now = Date.now();
-    if (cooldownMap.size > 80) {
+    if (cooldownMap.size > 100) {
         for (const [k, entry] of cooldownMap.entries()) {
             if (!entry || entry.until <= now) cooldownMap.delete(k);
         }
@@ -238,16 +291,6 @@ export default async function handler(req) {
     const wantStream = body.stream === true;
     const taskType = String(body.taskType || "heavy_author");
     const clientPreferred = String(body.preferredModel || "").trim();
-
-    // Bảng Model 2 tầng sạch:
-    // - Giải sâu / Vẽ hình [GEOM] / Soạn bài / OCR: ưu tiên gemini-3-flash-preview -> phao cuối gemini-3.5-flash-lite
-    // - Tác vụ JSON tốc độ cao (fast_json): ưu tiên gemini-3.5-flash-lite -> dự phòng gemini-3-flash-preview
-    const baseModels = taskType === "fast_json"
-        ? ["gemini-3.5-flash-lite", "gemini-3-flash-preview"]
-        : ["gemini-3-flash-preview", "gemini-3.5-flash-lite"];
-
-    const rawModels = clientPreferred ? [clientPreferred, ...baseModels] : baseModels;
-    const models = rawModels.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
     const sysInstruction = String(body.systemInstruction || "");
     const temperature = typeof body.temperature === "number" ? body.temperature : 0.35;
@@ -282,10 +325,21 @@ export default async function handler(req) {
         });
     }
 
+    const routing = resolveModelOrder(taskType, hasImages, clientPreferred, keys, now);
+    const models = routing.models;
     const keyOrder = buildShuffledKeyOrder(keys.length);
     const reqStart = Date.now();
     const maxTotalMs = 45000;
     const trace = [];
+    if (routing.reserveTriggered) {
+        trace.push({
+            m: PRIMARY_STRONG_MODEL,
+            k: "reserve",
+            s: "RESERVED",
+            ready: routing.previewReady,
+            threshold: routing.reserveThreshold
+        });
+    }
     const clientSignal = req.signal || null;
 
     // ========================================================================
@@ -488,7 +542,6 @@ export default async function handler(req) {
                                 trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
                                 setCooldown(pairId, TIMEOUT_COOLDOWN_MS, "timeout");
                                 lastError = `Model ${model} chậm quá ${Math.round(curTimeoutMs / 1000)}s`;
-                                // Chỉ cho phép tối đa 1 lần TIMEOUT trên model này rồi hạ ngay xuống tầng sau
                                 break;
                             }
                             trace.push({ m: model, k: keyTag, s: "ERR", ms: Date.now() - tAttempt });
@@ -529,9 +582,6 @@ export default async function handler(req) {
 
     // ========================================================================
     // NHÁNH 2: CHUNKED JSON HEARTBEAT (CHO VẼ HÌNH [GEOM], APP CŨ, ADMIN, ARENA & SAFARI iOS 12)
-    // Mở ReadableStream trả ngay HTTP 200 + 32 khoảng trắng (\n) trong ~5ms,
-    // nhả nhịp " \n" mỗi 4s giữ kết nối vượt trần 25s TTFB Vercel & hủy hedgeTimer 4s của Client.
-    // Khoảng trắng trước '{' hợp lệ chuẩn RFC 8259 -> res.json() / JSON.parse() tự bỏ qua.
     // ========================================================================
     const encoder = new TextEncoder();
     let jsonStreamClosed = false;
@@ -699,7 +749,6 @@ export default async function handler(req) {
                                 trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
                                 setCooldown(pairId, TIMEOUT_COOLDOWN_MS, "timeout");
                                 lastError = `Quá thời gian chờ AI (${Math.round(curTimeoutMs / 1000)}s - ${model}).`;
-                                // Tối đa 1 lần TIMEOUT trên model này -> hạ ngay xuống gemini-3.5-flash-lite
                                 break;
                             }
                             trace.push({ m: model, k: keyTag, s: "ERR", ms: Date.now() - tAttempt });
