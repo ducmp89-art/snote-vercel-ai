@@ -1,9 +1,9 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.4 (SINGAPORE SIN1)
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.5 (SINGAPORE SIN1)
 // Kỹ thuật: Instant SSE (Nhánh 1) + Chunked JSON Heartbeat 5ms (Nhánh 2 -> chống 504)
 //           + Clean 2-Tier Models (gemini-3-flash-preview -> gemini-3.5-flash-lite)
+//           + Smart 429 Cooldown Split (RPM 35s vs RPD 15m) + Cooldown Trace & poolHealth
 //           + Thinking Token Floor (>=4096/6144 -> chống cụt JSON dòng 3.x)
-//           + 9-Account Pool Shuffle (7 keys fast-429 scan, 1-timeout fail-down)
 // ============================================================================
 
 export const config = {
@@ -37,13 +37,75 @@ const SSE_HEADERS = {
     "X-Accel-Buffering": "no"
 };
 
+// Lưu { until: number, reason: "rpm" | "rpd" | "404" | "invalid" | "timeout" }
 const cooldownMap = new Map();
-const COOLDOWN_MS = 10 * 60 * 1000;
+const RPM_COOLDOWN_MS = 35 * 1000;
+const RPD_COOLDOWN_MS = 15 * 60 * 1000;
 const NOT_FOUND_COOLDOWN_MS = 30 * 60 * 1000;
 const TIMEOUT_COOLDOWN_MS = 2 * 60 * 1000;
 
 function jsonResponse(obj, status = 200) {
     return new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
+}
+
+function setCooldown(pairId, durationMs, reason) {
+    cooldownMap.set(pairId, {
+        until: Date.now() + durationMs,
+        reason: reason || "rpm"
+    });
+}
+
+function getActiveCooldown(pairId, now) {
+    const entry = cooldownMap.get(pairId);
+    if (!entry) return null;
+    if (entry.until <= now) {
+        cooldownMap.delete(pairId);
+        return null;
+    }
+    return entry;
+}
+
+function classify429Error(errObj) {
+    const rawMsg = String(errObj?.error?.message || "");
+    const rawDetails = errObj?.error?.details ? JSON.stringify(errObj.error.details) : "";
+    const combined = rawMsg + " " + rawDetails;
+    const isDaily = /per\s*day|PerDay|Daily|GenerateRequestsPerDay/i.test(combined);
+    return {
+        reason: isDaily ? "rpd" : "rpm",
+        traceStatus: isDaily ? "429_RPD" : "429_RPM",
+        cooldownMs: isDaily ? RPD_COOLDOWN_MS : RPM_COOLDOWN_MS,
+        shortMsg: rawMsg ? (" - " + rawMsg.slice(0, 110)) : ""
+    };
+}
+
+function buildPoolHealth(keys, modelsToCheck) {
+    const now = Date.now();
+    const health = {};
+    for (const model of modelsToCheck) {
+        let ready = 0;
+        let cooling = 0;
+        let minRetryMs = Infinity;
+        const reasons = {};
+        for (let i = 0; i < keys.length; i++) {
+            const pairId = `${keys[i].slice(-6)}_${model}`;
+            const cd = getActiveCooldown(pairId, now);
+            if (cd) {
+                cooling++;
+                reasons[cd.reason] = (reasons[cd.reason] || 0) + 1;
+                const rem = cd.until - now;
+                if (rem < minRetryMs) minRetryMs = rem;
+            } else {
+                ready++;
+            }
+        }
+        health[model] = {
+            ready,
+            cooling,
+            reasons,
+            minRetrySec: cooling > 0 && isFinite(minRetryMs) ? Math.max(1, Math.ceil(minRetryMs / 1000)) : 0
+        };
+    }
+    return health;
 }
 
 function buildShuffledKeyOrder(length) {
@@ -124,10 +186,10 @@ function getModelAttemptPolicy(model, taskType, hasImages, poolSize) {
         };
     }
     // gemini-3-flash-preview (hoặc model chủ lực do client chỉ định):
-    // Cần ~18.5s cho bài hình đường tròn phức tạp -> đặt 26s, quét tối đa 7 key nếu gặp 429 nhanh
+    // Cần ~18.5s cho bài hình đường tròn phức tạp -> đặt 26s, quét tối đa 5 key/lượt tránh đốt cạn bể 9 key
     return {
         timeoutMs: 26000,
-        maxKeysToTry: Math.min(poolSize, 7)
+        maxKeysToTry: Math.min(poolSize, 5)
     };
 }
 
@@ -136,10 +198,17 @@ export default async function handler(req) {
         return new Response(null, { status: 204, headers: BASE_CORS });
     }
 
+    const rawKeys = String(process.env.GEMINI_API_KEY || "");
+    const keys = rawKeys.split(/[\n,;]+/).map(k => k.trim()).filter(Boolean);
+
     if (req.method !== "POST") {
-        const keyCount = String(process.env.GEMINI_API_KEY || "")
-            .split(/[\n,;]+/).map(k => k.trim()).filter(Boolean).length;
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.4 (sin1)", keyCount }, 200);
+        const poolHealth = buildPoolHealth(keys, ["gemini-3-flash-preview", "gemini-3.5-flash-lite"]);
+        return jsonResponse({
+            status: "ok",
+            service: "EduMaster Vercel Edge V4.5 (sin1)",
+            keyCount: keys.length,
+            poolHealth
+        }, 200);
     }
 
     let body = {};
@@ -155,16 +224,14 @@ export default async function handler(req) {
         return jsonResponse({ status: "error", error: "Thiếu prompt." }, 400);
     }
 
-    const rawKeys = String(process.env.GEMINI_API_KEY || "");
-    const keys = rawKeys.split(/[\n,;]+/).map(k => k.trim()).filter(Boolean);
     if (keys.length === 0) {
         return jsonResponse({ status: "error", error: "Chưa cấu hình GEMINI_API_KEY trên Vercel." }, 500);
     }
 
     const now = Date.now();
     if (cooldownMap.size > 80) {
-        for (const [k, exp] of cooldownMap.entries()) {
-            if (exp <= now) cooldownMap.delete(k);
+        for (const [k, entry] of cooldownMap.entries()) {
+            if (!entry || entry.until <= now) cooldownMap.delete(k);
         }
     }
 
@@ -172,7 +239,7 @@ export default async function handler(req) {
     const taskType = String(body.taskType || "heavy_author");
     const clientPreferred = String(body.preferredModel || "").trim();
 
-    // Bảng Model 2 tầng sạch (đã loại bỏ 3.6-flash, 3.8-flash, 3.1-flash-lite gây treo timeout 12s):
+    // Bảng Model 2 tầng sạch:
     // - Giải sâu / Vẽ hình [GEOM] / Soạn bài / OCR: ưu tiên gemini-3-flash-preview -> phao cuối gemini-3.5-flash-lite
     // - Tác vụ JSON tốc độ cao (fast_json): ưu tiên gemini-3.5-flash-lite -> dự phòng gemini-3-flash-preview
     const baseModels = taskType === "fast_json"
@@ -272,6 +339,10 @@ export default async function handler(req) {
                     }
 
                     let tried = 0;
+                    let skippedCount = 0;
+                    let minRetryMs = Infinity;
+                    const skipReasons = {};
+
                     for (let idx = 0; idx < keyOrder.length && tried < policy.maxKeysToTry; idx++) {
                         if (streamClosed || (clientSignal && clientSignal.aborted)) break;
                         const remainingMs = maxTotalMs - (Date.now() - reqStart);
@@ -281,7 +352,15 @@ export default async function handler(req) {
                         const apiKey = keys[keyIdx];
                         const keyTag = "k" + (keyIdx + 1);
                         const pairId = `${apiKey.slice(-6)}_${model}`;
-                        if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
+                        const checkNow = Date.now();
+                        const cd = getActiveCooldown(pairId, checkNow);
+                        if (cd) {
+                            skippedCount++;
+                            skipReasons[cd.reason] = (skipReasons[cd.reason] || 0) + 1;
+                            const remCd = cd.until - checkNow;
+                            if (remCd < minRetryMs) minRetryMs = remCd;
+                            continue;
+                        }
                         tried++;
 
                         const tAttempt = Date.now();
@@ -310,16 +389,16 @@ export default async function handler(req) {
                             });
 
                             if (apiRes.status === 429) {
-                                trace.push({ m: model, k: keyTag, s: 429, ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
                                 const e429 = await apiRes.json().catch(() => ({}));
-                                const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
-                                lastError = `429 (${model}, pool=${keys.length})${msg429}`;
+                                const info429 = classify429Error(e429);
+                                trace.push({ m: model, k: keyTag, s: info429.traceStatus, ms: Date.now() - tAttempt });
+                                setCooldown(pairId, info429.cooldownMs, info429.reason);
+                                lastError = `${info429.traceStatus} (${model}, pool=${keys.length})${info429.shortMsg}`;
                                 continue;
                             }
                             if (apiRes.status === 404) {
                                 trace.push({ m: model, k: keyTag, s: 404, ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                setCooldown(pairId, NOT_FOUND_COOLDOWN_MS, "404");
                                 lastError = `Model ${model} không mở trên key này (404)`;
                                 continue;
                             }
@@ -333,7 +412,7 @@ export default async function handler(req) {
                                 const errData = await apiRes.json().catch(() => ({}));
                                 lastError = errData?.error?.message || "HTTP 400";
                                 if (/API_KEY|key not valid|permission/i.test(lastError)) {
-                                    cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                    setCooldown(pairId, NOT_FOUND_COOLDOWN_MS, "invalid");
                                     continue;
                                 }
                                 break;
@@ -407,7 +486,7 @@ export default async function handler(req) {
                             }
                             if (err.name === "AbortError") {
                                 trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
+                                setCooldown(pairId, TIMEOUT_COOLDOWN_MS, "timeout");
                                 lastError = `Model ${model} chậm quá ${Math.round(curTimeoutMs / 1000)}s`;
                                 // Chỉ cho phép tối đa 1 lần TIMEOUT trên model này rồi hạ ngay xuống tầng sau
                                 break;
@@ -420,6 +499,17 @@ export default async function handler(req) {
                                 clientSignal.removeEventListener("abort", onClientAbort);
                             }
                         }
+                    }
+
+                    if (!succeeded && tried === 0 && skippedCount > 0) {
+                        trace.push({
+                            m: model,
+                            k: "pool",
+                            s: "COOLDOWN",
+                            skipped: skippedCount,
+                            reasons: skipReasons,
+                            minRetrySec: isFinite(minRetryMs) ? Math.max(1, Math.ceil(minRetryMs / 1000)) : 0
+                        });
                     }
                 }
 
@@ -503,6 +593,10 @@ export default async function handler(req) {
                     }
 
                     let tried = 0;
+                    let skippedCount = 0;
+                    let minRetryMs = Infinity;
+                    const skipReasons = {};
+
                     for (let idx = 0; idx < keyOrder.length && tried < policy.maxKeysToTry; idx++) {
                         if (jsonStreamClosed || (clientSignal && clientSignal.aborted)) break;
                         const remainingMs = maxTotalMs - (Date.now() - reqStart);
@@ -512,7 +606,15 @@ export default async function handler(req) {
                         const apiKey = keys[keyIdx];
                         const keyTag = "k" + (keyIdx + 1);
                         const pairId = `${apiKey.slice(-6)}_${model}`;
-                        if ((cooldownMap.get(pairId) || 0) > Date.now()) continue;
+                        const checkNow = Date.now();
+                        const cd = getActiveCooldown(pairId, checkNow);
+                        if (cd) {
+                            skippedCount++;
+                            skipReasons[cd.reason] = (skipReasons[cd.reason] || 0) + 1;
+                            const remCd = cd.until - checkNow;
+                            if (remCd < minRetryMs) minRetryMs = remCd;
+                            continue;
+                        }
                         tried++;
 
                         const tAttempt = Date.now();
@@ -527,16 +629,16 @@ export default async function handler(req) {
                             }, curTimeoutMs, clientSignal);
 
                             if (apiRes.status === 429) {
-                                trace.push({ m: model, k: keyTag, s: 429, ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + COOLDOWN_MS);
                                 const e429 = await apiRes.json().catch(() => ({}));
-                                const msg429 = e429?.error?.message ? (" - " + String(e429.error.message).slice(0, 110)) : "";
-                                lastError = `429 (${model}, pool=${keys.length})${msg429}`;
+                                const info429 = classify429Error(e429);
+                                trace.push({ m: model, k: keyTag, s: info429.traceStatus, ms: Date.now() - tAttempt });
+                                setCooldown(pairId, info429.cooldownMs, info429.reason);
+                                lastError = `${info429.traceStatus} (${model}, pool=${keys.length})${info429.shortMsg}`;
                                 continue;
                             }
                             if (apiRes.status === 404) {
                                 trace.push({ m: model, k: keyTag, s: 404, ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                setCooldown(pairId, NOT_FOUND_COOLDOWN_MS, "404");
                                 lastError = `Model ${model} không mở trên key này (404)`;
                                 continue;
                             }
@@ -555,7 +657,7 @@ export default async function handler(req) {
                                     return;
                                 }
                                 if (/API_KEY|key not valid|permission/i.test(errMsg)) {
-                                    cooldownMap.set(pairId, Date.now() + NOT_FOUND_COOLDOWN_MS);
+                                    setCooldown(pairId, NOT_FOUND_COOLDOWN_MS, "invalid");
                                     continue;
                                 }
                                 break;
@@ -595,7 +697,7 @@ export default async function handler(req) {
                             }
                             if (err.name === "AbortError") {
                                 trace.push({ m: model, k: keyTag, s: "TIMEOUT", ms: Date.now() - tAttempt });
-                                cooldownMap.set(pairId, Date.now() + TIMEOUT_COOLDOWN_MS);
+                                setCooldown(pairId, TIMEOUT_COOLDOWN_MS, "timeout");
                                 lastError = `Quá thời gian chờ AI (${Math.round(curTimeoutMs / 1000)}s - ${model}).`;
                                 // Tối đa 1 lần TIMEOUT trên model này -> hạ ngay xuống gemini-3.5-flash-lite
                                 break;
@@ -603,6 +705,17 @@ export default async function handler(req) {
                             trace.push({ m: model, k: keyTag, s: "ERR", ms: Date.now() - tAttempt });
                             lastError = err.message || "Lỗi mạng AI.";
                         }
+                    }
+
+                    if (tried === 0 && skippedCount > 0) {
+                        trace.push({
+                            m: model,
+                            k: "pool",
+                            s: "COOLDOWN",
+                            skipped: skippedCount,
+                            reasons: skipReasons,
+                            minRetrySec: isFinite(minRetryMs) ? Math.max(1, Math.ceil(minRetryMs / 1000)) : 0
+                        });
                     }
                 }
 
