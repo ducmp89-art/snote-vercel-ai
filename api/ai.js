@@ -1,7 +1,8 @@
 // ============================================================================
-// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.2.2 (SINGAPORE SIN1)
-// Kỹ thuật: Instant SSE Response (trả header trong 5ms -> chống 504 Timeout)
-//           + Smart 3-Tier Free-Tier Routing + AbortError Break & maxTotalMs
+// EDUMASTER 2026 - VERCEL EDGE AI GATEWAY V4.3 (SINGAPORE SIN1)
+// Kỹ thuật: Instant SSE Response (5ms -> chống 504 Timeout)
+//           + Thinking Token Floor (>=4096/6144 -> chống cụt JSON dòng 3.x)
+//           + Smart Fail-Fast (3 key/model, remBefore >= 12s -> giữ 3.6-flash)
 // ============================================================================
 
 export const config = {
@@ -47,7 +48,18 @@ async function fetchWithTimeout(url, options, timeoutMs) {
 }
 
 function buildGenerationConfig(model, taskType, temperature, maxOutputTokens) {
-    const generationConfig = { temperature, maxOutputTokens };
+    let effectiveMaxTokens = maxOutputTokens;
+
+    // Dòng Gemini 3 Preview / Thinking tính gộp thinking tokens vào maxOutputTokens
+    // -> Nâng sàn tối thiểu để tránh cắt cụt JSON/thẻ khi client truyền maxOutputTokens thấp (VD: 1800)
+    const isThinkingModel = /preview|thinking/i.test(model);
+    if (isThinkingModel) {
+        const minFloor = taskType === "deep_reasoning" ? 6144 : 4096;
+        effectiveMaxTokens = Math.min(12288, Math.max(effectiveMaxTokens, minFloor));
+    }
+
+    const generationConfig = { temperature, maxOutputTokens: effectiveMaxTokens };
+
     // CHỈ gắn thinkingConfig cho dòng 2.5 (tránh HTTP 400 ở dòng 3.x và tránh budget=0 trên 2.5-pro)
     if (model.indexOf("2.5") !== -1) {
         const isPro = model.indexOf("pro") !== -1;
@@ -67,7 +79,7 @@ export default async function handler(req) {
     if (req.method !== "POST") {
         const keyCount = String(process.env.GEMINI_API_KEY || "")
             .split(/[\n,;]+/).map(k => k.trim()).filter(Boolean).length;
-        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.2.2 (sin1)", keyCount }, 200);
+        return jsonResponse({ status: "ok", service: "EduMaster Vercel Edge V4.3 (sin1)", keyCount }, 200);
     }
 
     let body = {};
@@ -100,7 +112,7 @@ export default async function handler(req) {
     const taskType = String(body.taskType || "heavy_author");
     const clientPreferred = String(body.preferredModel || "").trim();
 
-    // Phân tầng 3 cấp chuẩn Free Tier (bỏ 3.7-flash & 3.5-flash đã khai tử; giữ 3.8-flash làm dự phòng)
+    // Hướng B2: Giữ gemini-3-flash-preview ở vị trí số 1 cho deep_reasoning & heavy_author
     const baseModels = taskType === "deep_reasoning"
         ? ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
         : (taskType === "fast_json"
@@ -143,7 +155,8 @@ export default async function handler(req) {
         });
     }
 
-    const maxKeysToTry = Math.min(keys.length, 6);
+    // Fail-Fast: tối đa 3 key/model (xoay vòng ngẫu nhiên trên toàn bộ bể key)
+    const maxKeysToTry = Math.min(keys.length, 3);
     const startIdx = Math.floor(Math.random() * keys.length);
     const reqStart = Date.now();
     const maxTotalMs = taskType === "deep_reasoning" ? 38000 : 36000;
@@ -171,7 +184,8 @@ export default async function handler(req) {
                     if (succeeded) break;
                     const remBefore = maxTotalMs - (Date.now() - reqStart);
                     if (remBefore < 4000) break;
-                    if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 22000) continue;
+                    // Hạ từ 22s -> 12s để vẫn kịp chuyển sang gemini-3.6-flash thay vì nhảy thẳng xuống lite
+                    if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 12000) continue;
 
                     const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
                     const reqPayload = {
@@ -333,7 +347,7 @@ export default async function handler(req) {
     for (const model of models) {
         const remBefore = maxTotalMs - (Date.now() - reqStart);
         if (remBefore < 4000) break;
-        if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 22000) continue;
+        if (model !== models[0] && model.indexOf("lite") === -1 && remBefore < 12000) continue;
 
         const generationConfig = buildGenerationConfig(model, taskType, temperature, maxOutputTokens);
         const reqPayload = {
