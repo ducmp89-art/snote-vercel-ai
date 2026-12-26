@@ -11,8 +11,8 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.1';
-const CHANNEL = 'vercel-sin1-v5.1';
+const VERSION = 'V5.2';
+const CHANNEL = 'vercel-sin1-v5.2';
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -371,11 +371,13 @@ function buildRoutePlan(lane, pool) {
       { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
     ],
     author: [
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 5 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 5 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3 },
+      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 3 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
       { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 20000, maxKeys: 3 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 2 },
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3 },
     ],
     reflex: [
       { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 3 },
@@ -418,7 +420,8 @@ function normalizeInputs(body) {
 
   const lane = detectLane({ ...body, prompt, images });
   const rawMax = Number(body.maxOutputTokens || body.maxTokens || 0);
-  const floorTokens = lane === 'vision' ? 6144 : lane === 'priority' ? 4096 : 2400;
+  const floorTokens =
+    lane === 'vision' || lane === 'author' ? 6144 : lane === 'priority' ? 4096 : 2400;
   const maxOutputTokens = rawMax > 0 ? Math.max(rawMax, lane === 'priority' || lane === 'vision' ? floorTokens : rawMax) : floorTokens;
 
   const temperature =
@@ -676,7 +679,7 @@ async function computeCacheKey(inp) {
   const normSys = inp.systemPrompt.replace(/\s+/g, ' ').trim();
   const sig = `${inp.lane}|${inp.jsonMode ? '1' : '0'}|${normSys}|${normPrompt}`;
   const hash = await sha256Hex(sig);
-  return `edu:cache:v5:${hash}`;
+  return `edu:cache:v52:${hash}`;
 }
 
 async function executeRouteJson(inp, pool, customPlan) {
