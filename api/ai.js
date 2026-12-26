@@ -1,11 +1,9 @@
 /**
- * EduMaster AI OS — Gateway V5.0 (Vercel Edge SIN1)
- * 5-Layer Hybrid Intelligence:
- *  - L1: Edge Singleflight + In-Memory Cooldown & EWMA Health
- *  - L2: Upstash Redis REST (Shared Cooldown + Exact Prompt Cache)
- *  - L3: Adaptive Cognitive Router (Priority / Author / Reflex / Vision / Council)
- *  - L4: Multi-Provider Plug-and-Play (Google AI Studio + Mistral + Groq + Cerebras)
- *  - L5: Instant SSE (5ms) & Chunked JSON Heartbeat (anti-504 / Safari iOS 12 safe)
+ * EduMaster AI OS — Gateway V5.1 (Vercel Edge SIN1)
+ * Upgrades over V5.0:
+ *  - Redis Pipeline Rate Limiter (2-tier: Per-User 20/min + School-NAT-safe Per-IP 120/min)
+ *  - Origin Guard (allows production domain, localhost, and local file:// unless STRICT_ORIGIN=1)
+ *  - Enhanced AI Ops Telemetry (cacheHitRatePct, rateLimited, blockedOrigins)
  */
 
 export const config = {
@@ -13,27 +11,65 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.0';
-const CHANNEL = 'vercel-sin1-v5.0';
+const VERSION = 'V5.1';
+const CHANNEL = 'vercel-sin1-v5.1';
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Edu-Client, X-Edu-Task',
-  'Access-Control-Expose-Headers': 'X-Edu-Gateway, X-Edu-Provider, X-Edu-Model, X-Edu-Cache, X-Edu-Lane',
-};
+const DEFAULT_ALLOWED_HOSTS = [
+  'edtech.ducmp89.workers.dev',
+  'edumaster-ai-sin1.vercel.app',
+  'localhost',
+  '127.0.0.1',
+];
+
+function buildCorsHeaders(origin) {
+  return {
+    'Access-Control-Allow-Origin': origin && origin !== 'null' ? origin : '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Edu-Client, X-Edu-Task, X-Edu-Role',
+    'Access-Control-Expose-Headers': 'X-Edu-Gateway, X-Edu-Provider, X-Edu-Model, X-Edu-Cache, X-Edu-Lane, X-Edu-RateLimit-Remaining',
+  };
+}
+
+function isOriginAllowed(req) {
+  const origin = req.headers.get('origin') || '';
+  const strict = String(process.env.STRICT_ORIGIN || '').trim() === '1';
+
+  // Allow direct browser GET /api/ai and local file:// testing unless STRICT_ORIGIN=1
+  if (!origin || origin === 'null') {
+    return !strict;
+  }
+
+  let host = '';
+  try {
+    host = new URL(origin).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  const extraHosts = String(process.env.ALLOWED_ORIGINS || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+    .filter(Boolean);
+
+  const allowList = DEFAULT_ALLOWED_HOSTS.concat(extraHosts);
+  if (allowList.includes(host)) return true;
+  if (host.endsWith('.pages.dev') || host.endsWith('.workers.dev')) return true;
+  return false;
+}
 
 // ============================================================================
 // 1. STATE IN-MEMORY (Isolate-level L1)
 // ============================================================================
-const localCooldown = new Map(); // key: "provider:model:kIdx" -> { until, reason, code }
-const ewmaLatency = new Map();   // key: "provider:model" -> ms
-const inFlightMap = new Map();   // key: cacheHash -> Promise
+const localCooldown = new Map();
+const ewmaLatency = new Map();
+const inFlightMap = new Map();
 const localStats = {
   startedAt: Date.now(),
   requests: 0,
   cacheHits: 0,
   singleflightHits: 0,
+  rateLimited: 0,
+  blockedOrigins: 0,
   errors: 0,
   byProvider: {},
 };
@@ -87,7 +123,7 @@ function getPoolConfig() {
 }
 
 // ============================================================================
-// 3. UPSTASH REDIS REST CLIENT (Fail-Safe, Timeout 1.8s)
+// 3. UPSTASH REDIS REST CLIENT (Single & Pipeline, Fail-Safe 1.8s)
 // ============================================================================
 async function redisCmd(redisCfg, args) {
   if (!redisCfg || !redisCfg.enabled) return null;
@@ -113,12 +149,92 @@ async function redisCmd(redisCfg, args) {
   }
 }
 
+async function redisPipeline(redisCfg, commands) {
+  if (!redisCfg || !redisCfg.enabled) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1800);
+  try {
+    const res = await fetch(`${redisCfg.url}/pipeline`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${redisCfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(commands),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sha256Hex(text) {
   const buf = new TextEncoder().encode(text);
   const hash = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(hash))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+// ============================================================================
+// 3B. 2-TIER RATE LIMITER (School-WiFi NAT Safe)
+// ============================================================================
+function getClientIp(req) {
+  const xff = req.headers.get('x-forwarded-for') || '';
+  if (xff) return xff.split(',')[0].trim();
+  return req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || 'unknown';
+}
+
+async function checkRateLimit(req, body, redisCfg) {
+  if (!redisCfg || !redisCfg.enabled) {
+    return { allowed: true, remaining: 999, limit: 999 };
+  }
+
+  const ip = getClientIp(req);
+  const rawUid = String(body.clientId || body.uid || req.headers.get('x-edu-client') || '').trim().slice(0, 48);
+  const role = String(body.clientRole || req.headers.get('x-edu-role') || '').toLowerCase();
+  const isAdmin = role === 'admin' || role === 'teacher';
+
+  const ipLimit = 120; // High ceiling for school computer labs behind 1 NAT IP
+  const userLimit = isAdmin ? 60 : 20;
+  const windowSec = 60;
+
+  const ipKey = `edu:rl:ip:${ip}`;
+  const cmds = [
+    ['INCR', ipKey],
+    ['EXPIRE', ipKey, String(windowSec), 'NX'],
+  ];
+
+  let userKey = '';
+  if (rawUid) {
+    userKey = `edu:rl:u:${rawUid}`;
+    cmds.push(['INCR', userKey]);
+    cmds.push(['EXPIRE', userKey, String(windowSec), 'NX']);
+  }
+
+  const pipeRes = await redisPipeline(redisCfg, cmds);
+  if (!Array.isArray(pipeRes)) {
+    return { allowed: true, remaining: userLimit, limit: userLimit }; // Fail-open if Redis hiccups
+  }
+
+  const ipCount = Number((pipeRes[0] && pipeRes[0].result) || 0);
+  if (ipCount > ipLimit) {
+    return { allowed: false, remaining: 0, limit: ipLimit, scope: 'ip' };
+  }
+
+  if (userKey && pipeRes[2]) {
+    const uCount = Number(pipeRes[2].result || 0);
+    if (uCount > userLimit) {
+      return { allowed: false, remaining: 0, limit: userLimit, scope: 'user' };
+    }
+    return { allowed: true, remaining: Math.max(0, userLimit - uCount), limit: userLimit };
+  }
+
+  return { allowed: true, remaining: Math.max(0, ipLimit - ipCount), limit: ipLimit };
 }
 
 // ============================================================================
@@ -152,9 +268,7 @@ async function isSlotCooledDown(redisCfg, provider, model, keyIdx) {
           localCooldown.set(cdKey(provider, model, keyIdx), parsed);
           return parsed;
         }
-      } catch {
-        // ignore parse error
-      }
+      } catch {}
     }
   }
   return null;
@@ -163,10 +277,10 @@ async function isSlotCooledDown(redisCfg, provider, model, keyIdx) {
 function classifyFailure(status, errMsg) {
   const msg = String(errMsg || '').toLowerCase();
   if (status === 401 || status === 403) {
-    return { reason: `AUTH_${status}`, sec: 1800, badKey: true }; // 30m
+    return { reason: `AUTH_${status}`, sec: 1800, badKey: true };
   }
   if (status === 404 || (status === 400 && (msg.includes('api key') || msg.includes('invalid') || msg.includes('not found')))) {
-    return { reason: `INVALID_${status}`, sec: 1800, badKey: msg.includes('api key') }; // 30m
+    return { reason: `INVALID_${status}`, sec: 1800, badKey: msg.includes('api key') };
   }
   if (status === 429) {
     const isRpd =
@@ -176,11 +290,11 @@ function classifyFailure(status, errMsg) {
       msg.includes('quota exceeded') ||
       msg.includes('limit: 20');
     return isRpd
-      ? { reason: '429_RPD', sec: 900, badKey: false } // 15m
-      : { reason: '429_RPM', sec: 35, badKey: false }; // 35s
+      ? { reason: '429_RPD', sec: 900, badKey: false }
+      : { reason: '429_RPM', sec: 35, badKey: false };
   }
   if (status === 408 || msg.includes('timeout') || msg.includes('abort')) {
-    return { reason: 'TIMEOUT', sec: 120, badKey: false }; // 2m
+    return { reason: 'TIMEOUT', sec: 120, badKey: false };
   }
   if (status >= 500) {
     return { reason: `HTTP_${status}`, sec: 90, badKey: false };
@@ -198,7 +312,6 @@ async function markSlotCooldown(redisCfg, provider, model, keyIdx, status, errMs
   const k = cdKey(provider, model, keyIdx);
   localCooldown.set(k, entry);
 
-  // If 401/403 (bad API key), also mark provider-level key sentinel for telemetry
   if (info.badKey) {
     localCooldown.set(`${provider}:__BADKEY__:k${keyIdx + 1}`, entry);
   }
@@ -217,7 +330,7 @@ function recordEwma(provider, model, ms) {
 }
 
 // ============================================================================
-// 5. ADAPTIVE COGNITIVE ROUTER (2-Lane -> 4-Lane Multi-Brain)
+// 5. ADAPTIVE COGNITIVE ROUTER (4-Lane Multi-Brain)
 // ============================================================================
 function detectLane(body) {
   const task = String(body.taskType || body.task || '').toLowerCase();
@@ -242,7 +355,6 @@ function detectLane(body) {
 }
 
 function buildRoutePlan(lane, pool) {
-  // Strictly verified models only (no banned models: 3.6-flash, 3.8-flash, helium, gemma-4-*, 2.5-flash-lite)
   const plans = {
     vision: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
@@ -480,7 +592,6 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
       return { ok: false, emittedAny: false, status: res.status, error: errBody.slice(0, 240) };
     }
 
-    // First byte arrived -> clear initial connection timeout
     clearTimeout(timer);
 
     const reader = res.body.getReader();
@@ -521,9 +632,7 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
             fullText += delta;
             onChunk(delta);
           }
-        } catch {
-          // ignore partial JSON frame
-        }
+        } catch {}
       }
     }
 
@@ -630,7 +739,6 @@ async function executeRouteJson(inp, pool, customPlan) {
 }
 
 async function executeCouncil(inp, pool) {
-  // Primary Brain (Gemini Priority) vs Secondary Brain (Groq / Mistral / Gemini-4-Hydrogen)
   const primaryPlan = [
     { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3 },
     { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 16000, maxKeys: 3 },
@@ -671,7 +779,6 @@ async function handleJsonExecution(inp, pool) {
   const cacheable = canCacheRequest(inp);
   const cacheKey = cacheable ? await computeCacheKey(inp) : null;
 
-  // 1. L2 Exact Cache (Upstash Redis)
   if (cacheKey && pool.redis.enabled) {
     const cachedRaw = await redisCmd(pool.redis, ['GET', cacheKey]);
     if (cachedRaw) {
@@ -694,13 +801,10 @@ async function handleJsonExecution(inp, pool) {
             trace: ['HIT:UPSTASH_REDIS'],
           };
         }
-      } catch {
-        // ignore corrupted cache
-      }
+      } catch {}
     }
   }
 
-  // 2. L1 Edge Singleflight (coalesce identical concurrent requests)
   if (cacheKey && inFlightMap.has(cacheKey)) {
     localStats.singleflightHits++;
     const shared = await inFlightMap.get(cacheKey);
@@ -710,7 +814,7 @@ async function handleJsonExecution(inp, pool) {
   const runPromise = (async () => {
     const result = await executeRouteJson(inp, pool);
     if (result.ok && !result.truncated && cacheKey && pool.redis.enabled) {
-      const ttl = inp.lane === 'author' ? 86400 : 21600; // 24h for lessons, 6h for general
+      const ttl = inp.lane === 'author' ? 86400 : 21600;
       const toStore = JSON.stringify({
         text: result.text,
         model: result.model,
@@ -731,9 +835,9 @@ async function handleJsonExecution(inp, pool) {
 }
 
 // ============================================================================
-// 8. TELEMETRY ENDPOINT (GET /api/ai)
+// 8. TELEMETRY ENDPOINT (GET /api/ai) — Feeds Admin AI Ops Monitor
 // ============================================================================
-async function handleGetHealth(pool) {
+async function handleGetHealth(pool, corsHeaders) {
   const now = Date.now();
   const activeCooldowns = [];
   const badKeys = [];
@@ -757,12 +861,20 @@ async function handleGetHealth(pool) {
     redisPing = pong === 'PONG' ? 'connected' : 'unreachable';
   }
 
+  const savedCalls = localStats.cacheHits + localStats.singleflightHits;
+  const cacheHitRatePct = localStats.requests > 0 ? Math.round((savedCalls / localStats.requests) * 100) : 0;
+
   const payload = {
     ok: true,
     version: VERSION,
     channel: CHANNEL,
     region: 'sin1',
     redis: redisPing,
+    security: {
+      originGuard: true,
+      strictOrigin: String(process.env.STRICT_ORIGIN || '').trim() === '1',
+      rateLimit: pool.redis.enabled ? 'active (20/min user | 120/min IP)' : 'bypassed (no redis)',
+    },
     providers: {
       gemini: { enabled: pool.providers.gemini.enabled, keyCount: pool.providers.gemini.keys.length },
       mistral: { enabled: pool.providers.mistral.enabled, keyCount: pool.providers.mistral.keys.length },
@@ -781,33 +893,48 @@ async function handleGetHealth(pool) {
       activeCooldowns: activeCooldowns.slice(0, 15),
       ewmaMs: Object.fromEntries(ewmaLatency.entries()),
     },
-    stats: localStats,
+    stats: {
+      ...localStats,
+      cacheHitRatePct,
+    },
   };
 
   return new Response(JSON.stringify(payload, null, 2), {
     status: 200,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'X-Edu-Gateway': VERSION },
+    headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8', 'X-Edu-Gateway': VERSION },
   });
 }
 
 // ============================================================================
-// 9. MAIN EDGE HANDLER (Instant SSE + Chunked JSON Heartbeat)
+// 9. MAIN EDGE HANDLER
 // ============================================================================
 export default async function handler(req) {
+  const origin = req.headers.get('origin') || '';
+  const corsHeaders = buildCorsHeaders(origin);
+
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
 
   const pool = getPoolConfig();
 
   if (req.method === 'GET') {
-    return handleGetHealth(pool);
+    return handleGetHealth(pool, corsHeaders);
   }
 
   if (req.method !== 'POST') {
     return new Response(JSON.stringify({ ok: false, error: 'METHOD_NOT_ALLOWED' }), {
       status: 405,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  // Shield 1: Origin Guard
+  if (!isOriginAllowed(req)) {
+    localStats.blockedOrigins++;
+    return new Response(JSON.stringify({ ok: false, error: 'ORIGIN_NOT_ALLOWED' }), {
+      status: 403,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
     });
   }
 
@@ -817,41 +944,56 @@ export default async function handler(req) {
   } catch {
     return new Response(JSON.stringify({ ok: false, error: 'INVALID_JSON' }), {
       status: 400,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
     });
+  }
+
+  // Shield 2: 2-Tier Redis Rate Limit
+  const rl = await checkRateLimit(req, body, pool.redis);
+  if (!rl.allowed) {
+    localStats.rateLimited++;
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: 'RATE_LIMIT_EXCEEDED',
+        message: 'Bạn đang gửi yêu cầu quá nhanh, vui lòng chờ 1 phút rồi thử lại!',
+        scope: rl.scope,
+      }),
+      {
+        status: 429,
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': '60',
+          'X-Edu-RateLimit-Remaining': '0',
+        },
+      }
+    );
   }
 
   const inp = normalizeInputs(body);
   if (!inp.prompt) {
     return new Response(JSON.stringify({ ok: false, error: 'MISSING_PROMPT' }), {
       status: 400,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
     });
   }
 
   localStats.requests++;
   const encoder = new TextEncoder();
 
-  // --------------------------------------------------------------------------
-  // BRANCH A: Instant SSE (stream: true) — HTTP 200 in ~5ms
-  // --------------------------------------------------------------------------
+  // BRANCH A: Instant SSE (stream: true)
   if (inp.stream) {
     const stream = new ReadableStream({
       async start(controller) {
         const send = (str) => {
-          try {
-            controller.enqueue(encoder.encode(str));
-          } catch {
-            // client closed
-          }
+          try { controller.enqueue(encoder.encode(str)); } catch {}
         };
 
-        // Instant TTFB beat
         send(`: connected ${VERSION}\n\n`);
         const pingTimer = setInterval(() => send(': ping\n\n'), 4000);
 
         try {
-          // Check Redis cache first for instant SSE replay
           const cacheable = canCacheRequest(inp);
           const cacheKey = cacheable ? await computeCacheKey(inp) : null;
           if (cacheKey && pool.redis.enabled) {
@@ -866,9 +1008,7 @@ export default async function handler(req) {
                   send('data: [DONE]\n\n');
                   return;
                 }
-              } catch {
-                // ignore
-              }
+              } catch {}
             }
           }
 
@@ -932,7 +1072,6 @@ export default async function handler(req) {
               const failInfo = await markSlotCooldown(pool.redis, step.provider, step.model, kIdx, res.status, res.error);
               trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
 
-              // If partial text was already streamed to client, do not restart a second answer mid-stream
               if (res.emittedAny) {
                 succeeded = true;
                 send(`data: ${JSON.stringify({ done: true, truncated: true, error: failInfo.reason })}\n\n`);
@@ -953,11 +1092,7 @@ export default async function handler(req) {
           send('data: [DONE]\n\n');
         } finally {
           clearInterval(pingTimer);
-          try {
-            controller.close();
-          } catch {
-            // already closed
-          }
+          try { controller.close(); } catch {}
         }
       },
     });
@@ -965,29 +1100,23 @@ export default async function handler(req) {
     return new Response(stream, {
       status: 200,
       headers: {
-        ...CORS_HEADERS,
+        ...corsHeaders,
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
         'X-Edu-Gateway': VERSION,
         'X-Edu-Lane': inp.lane,
+        'X-Edu-RateLimit-Remaining': String(rl.remaining),
       },
     });
   }
 
-  // --------------------------------------------------------------------------
-  // BRANCH B: Chunked JSON Heartbeat (stream: false) — Anti-504 & iOS 12 Safe
-  // --------------------------------------------------------------------------
+  // BRANCH B: Chunked JSON Heartbeat (stream: false)
   const jsonStream = new ReadableStream({
     async start(controller) {
       const enqueue = (str) => {
-        try {
-          controller.enqueue(encoder.encode(str));
-        } catch {
-          // closed
-        }
+        try { controller.enqueue(encoder.encode(str)); } catch {}
       };
 
-      // Flush 32 spaces immediately (~5ms TTFB)
       enqueue('                                ');
       const hbTimer = setInterval(() => enqueue(' \n'), 4000);
 
@@ -998,11 +1127,7 @@ export default async function handler(req) {
         enqueue(JSON.stringify({ ok: false, error: String(err.message || err), channel: CHANNEL }));
       } finally {
         clearInterval(hbTimer);
-        try {
-          controller.close();
-        } catch {
-          // closed
-        }
+        try { controller.close(); } catch {}
       }
     },
   });
@@ -1010,11 +1135,12 @@ export default async function handler(req) {
   return new Response(jsonStream, {
     status: 200,
     headers: {
-      ...CORS_HEADERS,
+      ...corsHeaders,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Edu-Gateway': VERSION,
       'X-Edu-Lane': inp.lane,
+      'X-Edu-RateLimit-Remaining': String(rl.remaining),
     },
   });
 }
