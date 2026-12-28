@@ -9,7 +9,7 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.3.3';
+const VERSION = 'V5.3.4';
 const CHANNEL = 'vercel-sin1-v5.3.3';
 let laneRrCounter = Date.now() % 97;
 
