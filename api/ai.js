@@ -1,6 +1,6 @@
 /**
- * EduMaster AI OS — Gateway V5.3 (Vercel Edge SIN1)
- * Multi-Brain Adaptive Router • 2-Tier Cache (L1 LRU + L2 Redis) • Header-Aware Preemption
+ * EduMaster AI OS — Gateway V5.3.3 (Vercel Edge SIN1)
+ * Multi-Brain Adaptive Router • 2-Tier Cache (L1 LRU + L2 Redis) • Truncation Guard
  * Free-Tier Providers (No Credit Card): Gemini • Mistral • Groq • Cloudflare Workers AI • OpenRouter
  */
 
@@ -9,8 +9,9 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.3.2';
-const CHANNEL = 'vercel-sin1-v5.3.2';
+const VERSION = 'V5.3.3';
+const CHANNEL = 'vercel-sin1-v5.3.3';
+let laneRrCounter = Date.now() % 97;
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -379,6 +380,15 @@ function isSlotCooledDownLocal(provider, model, keyIdx) {
   return item;
 }
 
+function isProviderModelHealthyLocal(provider, model, pool) {
+  const pCfg = pool && pool.providers && pool.providers[provider];
+  if (!pCfg || !pCfg.enabled || !pCfg.keys.length) return false;
+  for (let kIdx = 0; kIdx < pCfg.keys.length; kIdx++) {
+    if (!isSlotCooledDownLocal(provider, model, kIdx)) return true;
+  }
+  return false;
+}
+
 function parseRetryAfterSec(rawHeader) {
   if (!rawHeader) return 0;
   const s = String(rawHeader).trim().toLowerCase();
@@ -393,6 +403,9 @@ function parseRetryAfterSec(rawHeader) {
 
 function classifyFailure(status, errMsg, retryAfterSec) {
   const msg = String(errMsg || '').toLowerCase();
+  if (status === 401 || status === 403) {
+    return { reason: `AUTH_${status}`, sec: 1800, badKey: true };
+  }
   if (status === 402) {
     return { reason: 'BILLING_402', sec: 1800, badKey: false };
   }
@@ -478,7 +491,7 @@ function recordEwma(provider, model, ms) {
 }
 
 // ============================================================================
-// 5. ADAPTIVE COGNITIVE ROUTER (4-Lane Quota Tiering + Active Load Balancing)
+// 5. ADAPTIVE COGNITIVE ROUTER (Academic Precision Tiering + Fair Load Balance)
 // ============================================================================
 function detectLane(body) {
   const task = String(body.taskType || body.task || '').toLowerCase();
@@ -499,7 +512,10 @@ function detectLane(body) {
     combined.includes('[PHUCKHAO]');
 
   if (task === 'deep_reasoning' || isHardTag) return 'priority';
-  if (task === 'fast_json' || task === 'reflex' || task === 'pet') return 'reflex';
+  // Tách fast_json (SnoteBlindVerifier kiểm định đề thi) lên làn author dùng model lớn;
+  // Làn reflex chỉ phục vụ tác vụ phản xạ nhẹ / Linh thú 3D (reflex, pet)
+  if (task === 'reflex' || task === 'pet') return 'reflex';
+  if (task === 'fast_json') return 'author';
   if (task === 'heavy_author' || combined.includes('[MINDMAP]') || prompt.length > 2600) return 'author';
   return 'author';
 }
@@ -508,62 +524,82 @@ function estimateInputTokens(inp) {
   return Math.ceil(((inp.prompt || '').length + (inp.systemPrompt || '').length) / 3.2);
 }
 
-function rotatePrimaryWorkhorses(steps) {
-  // Xoay vòng công bằng nhóm Tier 1 (tier === 1) để Mistral, Groq, Cloudflare, Gemini Lite đều gánh tải
-  const tier1 = steps.filter((s) => s.tier === 1);
-  const rest = steps.filter((s) => s.tier !== 1);
-  if (tier1.length <= 1) return steps;
+function rotatePrimaryWorkhorses(steps, pool, preferredProvider, advanceCounter) {
+  if (!Array.isArray(steps) || steps.length <= 1) return steps;
 
-  // Ưu tiên nhẹ các model có EWMA thấp nếu đã có dữ liệu, vẫn xoay vòng để không bỏ đói provider nào
-  const shift = rrCounter % tier1.length;
-  const rotated = tier1.slice(shift).concat(tier1.slice(0, shift));
-  return rotated.concat(rest);
+  // Cho phép Admin chỉ định đích danh nhà cung cấp khi test thực nghiệm từ F12
+  if (preferredProvider) {
+    const picked = steps.filter((s) => s.provider === preferredProvider);
+    const others = steps.filter((s) => s.provider !== preferredProvider);
+    if (picked.length > 0) return picked.concat(others);
+  }
+
+  const tier1Healthy = [];
+  const tier1Cooling = [];
+  const rest = [];
+
+  for (const s of steps) {
+    if (s.tier === 1) {
+      if (isProviderModelHealthyLocal(s.provider, s.model, pool)) tier1Healthy.push(s);
+      else tier1Cooling.push(s);
+    } else {
+      rest.push(s);
+    }
+  }
+
+  if (tier1Healthy.length <= 1) {
+    return tier1Healthy.concat(tier1Cooling, rest);
+  }
+
+  const idx = advanceCounter ? laneRrCounter++ : laneRrCounter;
+  const shift = idx % tier1Healthy.length;
+  const rotated = tier1Healthy.slice(shift).concat(tier1Healthy.slice(0, shift));
+  return rotated.concat(tier1Cooling, rest);
 }
 
 function buildRoutePlan(lane, pool, inp) {
   const estIn = inp ? estimateInputTokens(inp) : 0;
-  const isComplexAuthor = Boolean(
-    inp && ((inp.prompt + '\n' + inp.systemPrompt).includes('[MINDMAP]') || (inp.prompt + '\n' + inp.systemPrompt).includes('[NHANH]'))
-  );
+  const prefProv = inp ? inp.preferredProvider : '';
+  const isRealRequest = Boolean(inp);
 
   const plans = {
-    // VISION: Độc quyền Gemini (bảo vệ quỹ 400 RPD mạnh)
+    // VISION: Độc quyền Gemini (đưa gemini-4-hydrogen xuống cuối tránh kẹt timeout 26s ở sin1)
     vision: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 26000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 4 },
     ],
-    // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI]
+    // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù
     priority: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3, maxInTokens: 4800 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3, maxInTokens: 3200 },
       { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 16000, maxKeys: 4 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 16000, maxKeys: 4 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 4 },
     ],
-    // AUTHOR: Đẩy Mistral (~1B tok/tháng) + Groq (425ms) + Gemini Lite (10K RPD) lên gánh chính
+    // AUTHOR: Giảng bài sư phạm, S-Note, [MINDMAP] & Kiểm định đề fast_json (chỉ dùng model lớn chuẩn học thuật)
     author: [
-      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 22000, maxKeys: 3, tier: 1 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 3, tier: 1, maxInTokens: 4200 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 3, tier: 1, maxInTokens: 2800 },
+      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 22000, maxKeys: 3, tier: 1 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 2 },
       { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 18000, maxKeys: 3, tier: 2 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 1 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 2 },
       { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2, tier: 3 },
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3, tier: 3 },
       { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3, tier: 3 },
     ],
-    // REFLEX: Tốc độ siêu nhanh (< 1s) — Ưu tiên Cloudflare (300 RPM), Groq 20B, Mistral Small, Gemini Lite
+    // REFLEX: Phản xạ giao diện & Linh thú 3D (< 0.8s) — Cloudflare (300 RPM) & Groq 20B gánh chủ lực
     reflex: [
       { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 12000, maxKeys: 2, tier: 1 },
-      { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3, tier: 1, maxInTokens: 4500 },
-      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 14000, maxKeys: 2, tier: 1 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 1 },
+      { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3, tier: 1, maxInTokens: 4200 },
+      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 14000, maxKeys: 2, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 2 },
       { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
       { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 15000, maxKeys: 2, tier: 2 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 3 },
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 20000, maxKeys: 2, tier: 3 },
     ],
   };
@@ -571,13 +607,12 @@ function buildRoutePlan(lane, pool, inp) {
   let base = (plans[lane] || plans.author).filter((step) => {
     const p = pool.providers[step.provider];
     if (!p || !p.enabled) return false;
-    if (inp && step.maxInTokens && estIn > step.maxInTokens) return false;
+    if (inp && step.maxInTokens && estIn > step.maxInTokens && prefProv !== step.provider) return false;
     return true;
   });
 
-  // Với Sketchnote/Mindmap cần cấu trúc sâu & dài, giữ nguyên thứ tự chuẩn không đảo Groq ngắn lên trước
-  if ((lane === 'author' && !isComplexAuthor) || lane === 'reflex') {
-    base = rotatePrimaryWorkhorses(base);
+  if (lane === 'author' || lane === 'reflex' || prefProv) {
+    base = rotatePrimaryWorkhorses(base, pool, prefProv, isRealRequest);
   }
   return base;
 }
@@ -628,6 +663,11 @@ function normalizeInputs(body) {
     body.responseMimeType === 'application/json' ||
     String(body.taskType || '').toLowerCase() === 'fast_json';
 
+  const rawPrefProv = String(body.preferredProvider || '').trim().toLowerCase();
+  const preferredProvider = ['gemini', 'groq', 'cloudflare', 'mistral', 'openrouter', 'cerebras'].includes(rawPrefProv)
+    ? rawPrefProv
+    : '';
+
   return {
     prompt,
     systemPrompt,
@@ -636,9 +676,10 @@ function normalizeInputs(body) {
     maxOutputTokens,
     temperature,
     jsonMode,
+    preferredProvider,
     cacheKeyHint: String(body.cacheKeyHint || '').trim().slice(0, 120),
     stream: Boolean(body.stream),
-    noCache: Boolean(body.noCache || body.bypassCache),
+    noCache: Boolean(body.noCache || body.bypassCache || preferredProvider),
     council: Boolean(body.council || String(body.taskType || '').toLowerCase() === 'council'),
   };
 }
@@ -678,7 +719,7 @@ function resolveProviderMaxTokens(provider, inp) {
   if (provider === 'groq') {
     // Khóa an toàn dưới trần 8.000 TPM của Groq Free Tier
     const safeRoom = Math.max(512, 7400 - estIn);
-    return Math.min(inp.maxOutputTokens, safeRoom, 3200);
+    return Math.min(inp.maxOutputTokens, safeRoom, 3600);
   }
   if (provider === 'cloudflare') {
     return Math.min(inp.maxOutputTokens, 3072);
@@ -723,6 +764,10 @@ function buildOpenAIBody(provider, inp, model, stream) {
   };
   if (useJsonObj) {
     payload.response_format = { type: 'json_object' };
+  }
+  // Ngăn dòng gpt-oss trên Groq đốt hết quỹ max_tokens vào chuỗi suy nghĩ ngầm ở làn author/reflex
+  if (provider === 'groq' && /^openai\/gpt-oss-/i.test(String(model || '')) && inp.lane !== 'priority') {
+    payload.reasoning_effort = 'low';
   }
   return payload;
 }
@@ -818,7 +863,7 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
       res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildGeminiBody(inp)),
+        body: JSON.stringify(buildGeminiBody(inp, model)),
         signal: ctrl.signal,
       });
     } else {
@@ -911,13 +956,15 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
 }
 
 // ============================================================================
-// 7. CORE EXECUTION ENGINE (L1+L2 Cache + Singleflight + Rotation + Council)
+// 7. CORE EXECUTION ENGINE (L1+L2 Cache + Singleflight + Truncation Guard + Council)
 // ============================================================================
 function isPersonalizedPrompt(inp) {
   if (inp.cacheKeyHint) return false;
   const combined = inp.prompt + '\n' + inp.systemPrompt;
   return (
     combined.includes('[CÁC BƯỚC ĐÃ CHỐT') ||
+    combined.includes('LỊCH SỬ GẦN NHẤT') ||
+    combined.includes('HANH_DONG_HS') ||
     combined.includes('HỒ SƠ ĐIỂM YẾU') ||
     combined.includes('Lịch sử hội thoại') ||
     combined.includes('Em vừa viết nháp') ||
@@ -963,6 +1010,7 @@ async function executeRouteJson(inp, pool, customPlan) {
   const plan = customPlan || buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool, inp);
   const trace = [];
   let cdSkipped = 0;
+  let bestTruncatedFallback = null;
 
   for (const step of plan) {
     const pCfg = pool.providers[step.provider];
@@ -973,6 +1021,8 @@ async function executeRouteJson(inp, pool, customPlan) {
     const startOffset = rrCounter++ % totalKeys;
 
     let tried = 0;
+    let truncatedOnThisModel = false;
+
     for (let i = 0; i < totalKeys && tried < maxTry; i++) {
       const kIdx = (startOffset + i) % totalKeys;
       const cd = isSlotCooledDownLocal(step.provider, step.model, kIdx);
@@ -984,6 +1034,17 @@ async function executeRouteJson(inp, pool, customPlan) {
       tried++;
       const res = await callUpstreamJson(step.provider, step.model, pCfg.keys[kIdx], kIdx, inp, step.timeoutMs, pool);
       if (res.ok) {
+        // KHIÊN CHỐNG CỤT CÂU (Truncation Guard): nếu chạm trần max_tokens, giữ làm bản dự phòng
+        // và tự nhảy sang model/provider kế tiếp có trần token rộng hơn (trừ khi Admin khóa cứng preferredProvider)
+        if (res.truncated && !inp.preferredProvider) {
+          trace.push(`TRUNCATED_RETRY:${step.provider}:${step.model}:k${kIdx + 1}:${res.text.length}ch`);
+          if (!bestTruncatedFallback || res.text.length > bestTruncatedFallback.res.text.length) {
+            bestTruncatedFallback = { res, step, kIdx };
+          }
+          truncatedOnThisModel = true;
+          break; // Nhảy sang step (model/provider) tiếp theo thay vì thử key khác của cùng model đó
+        }
+
         localStats.byProvider[step.provider] = (localStats.byProvider[step.provider] || 0) + 1;
         if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
         trace.push(`OK:${step.provider}:${step.model}:k${kIdx + 1}:${res.latencyMs}ms`);
@@ -1013,6 +1074,29 @@ async function executeRouteJson(inp, pool, customPlan) {
       );
       trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
     }
+
+    if (truncatedOnThisModel) continue;
+  }
+
+  // Nếu mọi ứng viên sau đều lỗi nhưng đã thu được 1 bản truncated trước đó -> trả bản dài nhất thay vì báo lỗi
+  if (bestTruncatedFallback) {
+    const { res, step, kIdx } = bestTruncatedFallback;
+    localStats.byProvider[step.provider] = (localStats.byProvider[step.provider] || 0) + 1;
+    if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
+    trace.push(`FALLBACK_TRUNCATED:${step.provider}:${step.model}:k${kIdx + 1}`);
+    return {
+      ok: true,
+      text: res.text,
+      model: step.model,
+      provider: step.provider,
+      channel: CHANNEL,
+      lane: inp.lane,
+      cached: false,
+      truncated: true,
+      finishReason: res.finishReason,
+      latencyMs: res.latencyMs,
+      trace,
+    };
   }
 
   localStats.errors++;
@@ -1034,8 +1118,8 @@ async function executeCouncil(inp, pool) {
 
   const secondaryPlan = [
     { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 2 },
+    { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2 },
     { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
-    { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3 },
   ].filter((s) => pool.providers[s.provider]?.enabled);
 
   const [pRes, sRes] = await Promise.all([
