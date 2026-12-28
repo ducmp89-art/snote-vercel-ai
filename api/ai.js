@@ -10,7 +10,7 @@ export const config = {
 };
 
 const VERSION = 'V5.3';
-const CHANNEL = 'vercel-sin1-v5.3';
+const CHANNEL = 'vercel-sin1-v5.3.1';
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -393,8 +393,8 @@ function parseRetryAfterSec(rawHeader) {
 
 function classifyFailure(status, errMsg, retryAfterSec) {
   const msg = String(errMsg || '').toLowerCase();
-  if (status === 401 || status === 403) {
-    return { reason: `AUTH_${status}`, sec: 1800, badKey: true };
+  if (status === 402) {
+    return { reason: 'BILLING_402', sec: 1800, badKey: false };
   }
   if (status === 404 || (status === 400 && (msg.includes('api key') || msg.includes('invalid') || msg.includes('not found')))) {
     return { reason: `INVALID_${status}`, sec: 1800, badKey: msg.includes('api key') };
@@ -556,12 +556,12 @@ function buildRoutePlan(lane, pool, inp) {
     ],
     // REFLEX: Tốc độ siêu nhanh (< 1s) — Ưu tiên Cloudflare (300 RPM), Groq 20B, Mistral Small, Gemini Lite
     reflex: [
-      { provider: 'cloudflare', model: '@cf/qwen/qwen3-30b-a3b-fp8', timeoutMs: 12000, maxKeys: 2, tier: 1 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 12000, maxKeys: 2, tier: 1 },
       { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3, tier: 1, maxInTokens: 4500 },
       { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 14000, maxKeys: 2, tier: 1 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 1 },
       { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
-      { provider: 'cloudflare', model: '@cf/openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 15000, maxKeys: 2, tier: 2 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 2 },
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 20000, maxKeys: 2, tier: 3 },
     ],
@@ -609,7 +609,7 @@ function normalizeInputs(body) {
   const lane = detectLane({ ...body, prompt, systemPrompt, images });
   const rawMax = Number(body.maxOutputTokens || body.maxTokens || 0);
   const floorTokens =
-    lane === 'vision' || lane === 'author' ? 6144 : lane === 'priority' ? 4096 : 2400;
+    lane === 'priority' ? 8192 : lane === 'vision' || lane === 'author' ? 6144 : 2400;
   const maxOutputTokens =
     rawMax > 0
       ? Math.max(rawMax, lane === 'priority' || lane === 'vision' || lane === 'author' ? floorTokens : rawMax)
