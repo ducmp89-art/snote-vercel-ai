@@ -1,9 +1,7 @@
 /**
- * EduMaster AI OS — Gateway V5.1 (Vercel Edge SIN1)
- * Upgrades over V5.0:
- *  - Redis Pipeline Rate Limiter (2-tier: Per-User 20/min + School-NAT-safe Per-IP 120/min)
- *  - Origin Guard (allows production domain, localhost, and local file:// unless STRICT_ORIGIN=1)
- *  - Enhanced AI Ops Telemetry (cacheHitRatePct, rateLimited, blockedOrigins)
+ * EduMaster AI OS — Gateway V5.3 (Vercel Edge SIN1)
+ * Multi-Brain Adaptive Router • 2-Tier Cache (L1 LRU + L2 Redis) • Header-Aware Preemption
+ * Free-Tier Providers (No Credit Card): Gemini • Mistral • Groq • Cloudflare Workers AI • OpenRouter
  */
 
 export const config = {
@@ -11,8 +9,8 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.2.1';
-const CHANNEL = 'vercel-sin1-v5.2.1';
+const VERSION = 'V5.3';
+const CHANNEL = 'vercel-sin1-v5.3';
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -33,11 +31,7 @@ function buildCorsHeaders(origin) {
 function isOriginAllowed(req) {
   const origin = req.headers.get('origin') || '';
   const strict = String(process.env.STRICT_ORIGIN || '').trim() === '1';
-
-  // Allow direct browser GET /api/ai and local file:// testing unless STRICT_ORIGIN=1
-  if (!origin || origin === 'null') {
-    return !strict;
-  }
+  if (!origin || origin === 'null') return !strict;
 
   let host = '';
   try {
@@ -58,14 +52,21 @@ function isOriginAllowed(req) {
 }
 
 // ============================================================================
-// 1. STATE IN-MEMORY (Isolate-level L1)
+// 1. STATE IN-MEMORY (Isolate-level L1 Cache + Cooldown Mirror + EWMA)
 // ============================================================================
 const localCooldown = new Map();
 const ewmaLatency = new Map();
 const inFlightMap = new Map();
+const l1Cache = new Map();
+const L1_MAX_ITEMS = 80;
+const L1_TTL_MS = 10 * 60 * 1000;
+const CD_SYNC_INTERVAL_MS = 20 * 1000;
+let lastCdSyncAt = 0;
+
 const localStats = {
   startedAt: Date.now(),
   requests: 0,
+  l1Hits: 0,
   cacheHits: 0,
   singleflightHits: 0,
   rateLimited: 0,
@@ -75,8 +76,38 @@ const localStats = {
 };
 let rrCounter = 0;
 
+function l1Get(key) {
+  if (!key) return null;
+  const item = l1Cache.get(key);
+  if (!item) return null;
+  if (Date.now() > item.exp) {
+    l1Cache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  l1Cache.delete(key);
+  l1Cache.set(key, item);
+  return item.val;
+}
+
+function l1Set(key, val) {
+  if (!key || !val || !val.text || val.text.length > 32000) return;
+  if (l1Cache.has(key)) l1Cache.delete(key);
+  else if (l1Cache.size >= L1_MAX_ITEMS) {
+    const oldest = l1Cache.keys().next().value;
+    if (oldest) l1Cache.delete(oldest);
+  }
+  l1Cache.set(key, { val, exp: Date.now() + L1_TTL_MS });
+}
+
+function getTodayKey() {
+  // VN timezone UTC+7
+  const d = new Date(Date.now() + 7 * 3600 * 1000);
+  return `edu:stats:${d.toISOString().slice(0, 10)}`;
+}
+
 // ============================================================================
-// 2. PROVIDER & POOL CONFIG (Plug-and-Play Auto-Activation)
+// 2. PROVIDER & POOL CONFIG (Plug-and-Play Zero-Card Free Tier)
 // ============================================================================
 function parseKeys(raw) {
   if (!raw) return [];
@@ -88,9 +119,14 @@ function parseKeys(raw) {
 
 function getPoolConfig() {
   const geminiKeys = parseKeys(process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS);
-  const cerebrasKeys = parseKeys(process.env.CEREBRAS_API_KEY);
   const mistralKeys = parseKeys(process.env.MISTRAL_API_KEY);
   const groqKeys = parseKeys(process.env.GROQ_API_KEY);
+  const cerebrasKeys = parseKeys(process.env.CEREBRAS_API_KEY);
+  const openrouterKeys = parseKeys(process.env.OPENROUTER_API_KEY);
+
+  const cfTokens = parseKeys(process.env.CLOUDFLARE_API_TOKEN || process.env.CF_AI_TOKEN);
+  const cfAccountId = String(process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || '').trim();
+  const cfEnabled = Boolean(cfTokens.length > 0 && cfAccountId.length > 8);
 
   const redisUrl = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
   const redisToken = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
@@ -98,11 +134,6 @@ function getPoolConfig() {
   return {
     providers: {
       gemini: { keys: geminiKeys, enabled: geminiKeys.length > 0 },
-      cerebras: {
-        keys: cerebrasKeys,
-        enabled: cerebrasKeys.length > 0,
-        url: 'https://api.cerebras.ai/v1/chat/completions',
-      },
       mistral: {
         keys: mistralKeys,
         enabled: mistralKeys.length > 0,
@@ -112,6 +143,23 @@ function getPoolConfig() {
         keys: groqKeys,
         enabled: groqKeys.length > 0,
         url: 'https://api.groq.com/openai/v1/chat/completions',
+      },
+      cloudflare: {
+        keys: cfTokens,
+        enabled: cfEnabled,
+        url: cfEnabled
+          ? `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai/v1/chat/completions`
+          : '',
+      },
+      openrouter: {
+        keys: openrouterKeys,
+        enabled: openrouterKeys.length > 0,
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+      },
+      cerebras: {
+        keys: cerebrasKeys,
+        enabled: cerebrasKeys.length > 0,
+        url: 'https://api.cerebras.ai/v1/chat/completions',
       },
     },
     redis: {
@@ -123,7 +171,7 @@ function getPoolConfig() {
 }
 
 // ============================================================================
-// 3. UPSTASH REDIS REST CLIENT (Single & Pipeline, Fail-Safe 1.8s)
+// 3. UPSTASH REDIS REST CLIENT (Batched Pipeline, Fail-Safe 1.8s)
 // ============================================================================
 async function redisCmd(redisCfg, args) {
   if (!redisCfg || !redisCfg.enabled) return null;
@@ -150,7 +198,7 @@ async function redisCmd(redisCfg, args) {
 }
 
 async function redisPipeline(redisCfg, commands) {
-  if (!redisCfg || !redisCfg.enabled) return null;
+  if (!redisCfg || !redisCfg.enabled || !Array.isArray(commands) || !commands.length) return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 1800);
   try {
@@ -181,7 +229,7 @@ async function sha256Hex(text) {
 }
 
 // ============================================================================
-// 3B. 2-TIER RATE LIMITER (School-WiFi NAT Safe)
+// 3B. COMBINED ENTRY PIPELINE (Rate Limit + L2 Cache GET + Periodic CD Sync)
 // ============================================================================
 function getClientIp(req) {
   const xff = req.headers.get('x-forwarded-for') || '';
@@ -189,92 +237,161 @@ function getClientIp(req) {
   return req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || 'unknown';
 }
 
-async function checkRateLimit(req, body, redisCfg) {
-  if (!redisCfg || !redisCfg.enabled) {
-    return { allowed: true, remaining: 999, limit: 999 };
+function hydrateCooldownHash(rawList) {
+  if (!Array.isArray(rawList)) return;
+  const now = Date.now();
+  for (let i = 0; i + 1 < rawList.length; i += 2) {
+    const k = rawList[i];
+    const vStr = rawList[i + 1];
+    try {
+      const parsed = JSON.parse(vStr);
+      if (parsed && parsed.until > now) {
+        localCooldown.set(k, parsed);
+      }
+    } catch {}
   }
+}
 
+async function runEntryPipeline(req, body, redisCfg, cacheKey, skipL2Get) {
   const ip = getClientIp(req);
   const rawUid = String(body.clientId || body.uid || req.headers.get('x-edu-client') || '').trim().slice(0, 48);
   const role = String(body.clientRole || req.headers.get('x-edu-role') || '').toLowerCase();
   const isAdmin = role === 'admin' || role === 'teacher';
 
-  const ipLimit = 120; // High ceiling for school computer labs behind 1 NAT IP
+  const ipLimit = 120;
   const userLimit = isAdmin ? 60 : 20;
-  const windowSec = 60;
+
+  if (!redisCfg || !redisCfg.enabled) {
+    return { allowed: true, remaining: userLimit, limit: userLimit, l2Cached: null, expireCmds: [] };
+  }
 
   const ipKey = `edu:rl:ip:${ip}`;
-  const cmds = [
-    ['INCR', ipKey],
-    ['EXPIRE', ipKey, String(windowSec), 'NX'],
-  ];
+  const userKey = rawUid ? `edu:rl:u:${rawUid}` : '';
+  const cmds = [['INCR', ipKey]];
+  let idxUser = -1;
+  let idxCache = -1;
+  let idxCd = -1;
 
-  let userKey = '';
-  if (rawUid) {
-    userKey = `edu:rl:u:${rawUid}`;
+  if (userKey) {
+    idxUser = cmds.length;
     cmds.push(['INCR', userKey]);
-    cmds.push(['EXPIRE', userKey, String(windowSec), 'NX']);
+  }
+  if (cacheKey && !skipL2Get) {
+    idxCache = cmds.length;
+    cmds.push(['GET', cacheKey]);
+  }
+  const needCdSync = Date.now() - lastCdSyncAt > CD_SYNC_INTERVAL_MS;
+  if (needCdSync) {
+    idxCd = cmds.length;
+    cmds.push(['HGETALL', 'edu:cd:map']);
+    lastCdSyncAt = Date.now();
   }
 
   const pipeRes = await redisPipeline(redisCfg, cmds);
   if (!Array.isArray(pipeRes)) {
-    return { allowed: true, remaining: userLimit, limit: userLimit }; // Fail-open if Redis hiccups
+    return { allowed: true, remaining: userLimit, limit: userLimit, l2Cached: null, expireCmds: [] };
   }
 
+  const expireCmds = [];
   const ipCount = Number((pipeRes[0] && pipeRes[0].result) || 0);
+  if (ipCount === 1) expireCmds.push(['EXPIRE', ipKey, '60']);
+
+  let uCount = 0;
+  if (idxUser !== -1 && pipeRes[idxUser]) {
+    uCount = Number(pipeRes[idxUser].result || 0);
+    if (uCount === 1) expireCmds.push(['EXPIRE', userKey, '60']);
+  }
+
+  if (idxCd !== -1 && pipeRes[idxCd] && pipeRes[idxCd].result) {
+    hydrateCooldownHash(pipeRes[idxCd].result);
+  }
+
   if (ipCount > ipLimit) {
-    return { allowed: false, remaining: 0, limit: ipLimit, scope: 'ip' };
+    if (expireCmds.length) await redisPipeline(redisCfg, expireCmds);
+    return { allowed: false, remaining: 0, limit: ipLimit, scope: 'ip', l2Cached: null, expireCmds: [] };
+  }
+  if (userKey && uCount > userLimit) {
+    if (expireCmds.length) await redisPipeline(redisCfg, expireCmds);
+    return { allowed: false, remaining: 0, limit: userLimit, scope: 'user', l2Cached: null, expireCmds: [] };
   }
 
-  if (userKey && pipeRes[2]) {
-    const uCount = Number(pipeRes[2].result || 0);
-    if (uCount > userLimit) {
-      return { allowed: false, remaining: 0, limit: userLimit, scope: 'user' };
+  let l2Cached = null;
+  if (idxCache !== -1 && pipeRes[idxCache] && pipeRes[idxCache].result) {
+    try {
+      const parsed = JSON.parse(pipeRes[idxCache].result);
+      if (parsed && parsed.text) l2Cached = parsed;
+    } catch {}
+  }
+
+  const remaining = userKey ? Math.max(0, userLimit - uCount) : Math.max(0, ipLimit - ipCount);
+  return { allowed: true, remaining, limit: userKey ? userLimit : ipLimit, l2Cached, expireCmds };
+}
+
+async function flushExitPipeline(redisCfg, { expireCmds, cacheWrite, statDeltas }) {
+  if (!redisCfg || !redisCfg.enabled) return;
+  const cmds = Array.isArray(expireCmds) ? expireCmds.slice() : [];
+
+  if (cacheWrite && cacheWrite.key && cacheWrite.payload) {
+    cmds.push(['SETEX', cacheWrite.key, String(cacheWrite.ttl), cacheWrite.payload]);
+  }
+
+  if (statDeltas && Object.keys(statDeltas).length > 0) {
+    const dayKey = getTodayKey();
+    for (const [field, delta] of Object.entries(statDeltas)) {
+      if (delta) cmds.push(['HINCRBY', dayKey, field, String(delta)]);
     }
-    return { allowed: true, remaining: Math.max(0, userLimit - uCount), limit: userLimit };
+    cmds.push(['EXPIRE', dayKey, '172800', 'NX']); // Giữ số liệu 48h
   }
 
-  return { allowed: true, remaining: Math.max(0, ipLimit - ipCount), limit: ipLimit };
+  if (cmds.length > 0) {
+    await redisPipeline(redisCfg, cmds);
+  }
 }
 
 // ============================================================================
-// 4. COOLDOWN & EWMA HEALTH MANAGER
+// 4. COOLDOWN (0ms RAM + __BADKEY__ FIX) & HEADER-AWARE PREEMPTION
 // ============================================================================
 function cdKey(provider, model, keyIdx) {
   return `${provider}:${model}:k${keyIdx + 1}`;
 }
 
-function getLocalCooldown(provider, model, keyIdx) {
+function badKeySlot(provider, keyIdx) {
+  return `${provider}:__BADKEY__:k${keyIdx + 1}`;
+}
+
+function isSlotCooledDownLocal(provider, model, keyIdx) {
+  const now = Date.now();
+  // Kiểm tra khóa hỏng (401/403) trước để chặn ngay trên mọi model
+  const bk = badKeySlot(provider, keyIdx);
+  const badItem = localCooldown.get(bk);
+  if (badItem) {
+    if (now < badItem.until) return badItem;
+    localCooldown.delete(bk);
+  }
+
   const k = cdKey(provider, model, keyIdx);
   const item = localCooldown.get(k);
   if (!item) return null;
-  if (Date.now() >= item.until) {
+  if (now >= item.until) {
     localCooldown.delete(k);
     return null;
   }
   return item;
 }
 
-async function isSlotCooledDown(redisCfg, provider, model, keyIdx) {
-  const local = getLocalCooldown(provider, model, keyIdx);
-  if (local) return local;
-
-  if (redisCfg.enabled) {
-    const raw = await redisCmd(redisCfg, ['GET', `edu:cd:${cdKey(provider, model, keyIdx)}`]);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.until > Date.now()) {
-          localCooldown.set(cdKey(provider, model, keyIdx), parsed);
-          return parsed;
-        }
-      } catch {}
-    }
+function parseRetryAfterSec(rawHeader) {
+  if (!rawHeader) return 0;
+  const s = String(rawHeader).trim().toLowerCase();
+  const num = parseFloat(s);
+  if (!Number.isNaN(num) && num > 0) {
+    if (s.endsWith('ms')) return Math.ceil(num / 1000);
+    if (s.endsWith('m') && !s.endsWith('ms')) return Math.ceil(num * 60);
+    return Math.ceil(num);
   }
-  return null;
+  return 0;
 }
 
-function classifyFailure(status, errMsg) {
+function classifyFailure(status, errMsg, retryAfterSec) {
   const msg = String(errMsg || '').toLowerCase();
   if (status === 401 || status === 403) {
     return { reason: `AUTH_${status}`, sec: 1800, badKey: true };
@@ -288,22 +405,23 @@ function classifyFailure(status, errMsg) {
       msg.includes('daily') ||
       msg.includes('rpd') ||
       msg.includes('quota exceeded') ||
-      msg.includes('limit: 20');
-    return isRpd
-      ? { reason: '429_RPD', sec: 900, badKey: false }
-      : { reason: '429_RPM', sec: 35, badKey: false };
+      msg.includes('limit: 20') ||
+      msg.includes('tokens per day');
+    const baseSec = isRpd ? 900 : 35;
+    const sec = retryAfterSec > 0 ? Math.min(1800, Math.max(15, retryAfterSec)) : baseSec;
+    return { reason: isRpd ? '429_RPD' : '429_RPM', sec, badKey: false };
   }
   if (status === 408 || msg.includes('timeout') || msg.includes('abort')) {
-    return { reason: 'TIMEOUT', sec: 120, badKey: false };
+    return { reason: 'TIMEOUT', sec: 90, badKey: false };
   }
   if (status >= 500) {
-    return { reason: `HTTP_${status}`, sec: 90, badKey: false };
+    return { reason: `HTTP_${status}`, sec: 75, badKey: false };
   }
   return { reason: `ERR_${status || 0}`, sec: 45, badKey: false };
 }
 
-async function markSlotCooldown(redisCfg, provider, model, keyIdx, status, errMsg) {
-  const info = classifyFailure(status, errMsg);
+async function markSlotCooldown(redisCfg, provider, model, keyIdx, status, errMsg, retryAfterSec) {
+  const info = classifyFailure(status, errMsg, retryAfterSec);
   const entry = {
     until: Date.now() + info.sec * 1000,
     reason: info.reason,
@@ -312,14 +430,43 @@ async function markSlotCooldown(redisCfg, provider, model, keyIdx, status, errMs
   const k = cdKey(provider, model, keyIdx);
   localCooldown.set(k, entry);
 
-  if (info.badKey) {
-    localCooldown.set(`${provider}:__BADKEY__:k${keyIdx + 1}`, entry);
+  const cmds = [];
+  if (redisCfg && redisCfg.enabled) {
+    cmds.push(['HSET', 'edu:cd:map', k, JSON.stringify(entry)]);
+    cmds.push(['EXPIRE', 'edu:cd:map', '3600']);
   }
 
-  if (redisCfg.enabled) {
-    await redisCmd(redisCfg, ['SETEX', `edu:cd:${k}`, String(info.sec), JSON.stringify(entry)]);
+  if (info.badKey) {
+    const bk = badKeySlot(provider, keyIdx);
+    localCooldown.set(bk, entry);
+    if (redisCfg && redisCfg.enabled) {
+      cmds.push(['HSET', 'edu:cd:map', bk, JSON.stringify(entry)]);
+    }
+  }
+
+  if (cmds.length) {
+    await redisPipeline(redisCfg, cmds);
   }
   return info;
+}
+
+function maybePreemptRateLimit(headers, provider, model, keyIdx) {
+  if (!headers) return;
+  const remReq = headers.get('x-ratelimit-remaining-requests');
+  const remTok = headers.get('x-ratelimit-remaining-tokens');
+  const nearReq = remReq !== null && remReq !== '' && Number(remReq) <= 0;
+  const nearTok = remTok !== null && remTok !== '' && Number(remTok) < 1500;
+  if (nearReq || nearTok) {
+    const resetSec = parseRetryAfterSec(
+      headers.get('x-ratelimit-reset-requests') || headers.get('x-ratelimit-reset-tokens')
+    );
+    const sec = Math.min(60, Math.max(12, resetSec || 20));
+    localCooldown.set(cdKey(provider, model, keyIdx), {
+      until: Date.now() + sec * 1000,
+      reason: 'PREEMPT_RL',
+      code: 200,
+    });
+  }
 }
 
 function recordEwma(provider, model, ms) {
@@ -330,7 +477,7 @@ function recordEwma(provider, model, ms) {
 }
 
 // ============================================================================
-// 5. ADAPTIVE COGNITIVE ROUTER (4-Lane Multi-Brain)
+// 5. ADAPTIVE COGNITIVE ROUTER (4-Lane Quota Tiering + Active Load Balancing)
 // ============================================================================
 function detectLane(body) {
   const task = String(body.taskType || body.task || '').toLowerCase();
@@ -351,52 +498,91 @@ function detectLane(body) {
     combined.includes('[PHUCKHAO]');
 
   if (task === 'deep_reasoning' || isHardTag) return 'priority';
-  if (task === 'heavy_author' || combined.includes('[MINDMAP]') || prompt.length > 2600) return 'author';
   if (task === 'fast_json' || task === 'reflex' || task === 'pet') return 'reflex';
+  if (task === 'heavy_author' || combined.includes('[MINDMAP]') || prompt.length > 2600) return 'author';
   return 'author';
 }
 
-function buildRoutePlan(lane, pool) {
+function estimateInputTokens(inp) {
+  return Math.ceil(((inp.prompt || '').length + (inp.systemPrompt || '').length) / 3.2);
+}
+
+function rotatePrimaryWorkhorses(steps) {
+  // Xoay vòng công bằng nhóm Tier 1 (tier === 1) để Mistral, Groq, Cloudflare, Gemini Lite đều gánh tải
+  const tier1 = steps.filter((s) => s.tier === 1);
+  const rest = steps.filter((s) => s.tier !== 1);
+  if (tier1.length <= 1) return steps;
+
+  // Ưu tiên nhẹ các model có EWMA thấp nếu đã có dữ liệu, vẫn xoay vòng để không bỏ đói provider nào
+  const shift = rrCounter % tier1.length;
+  const rotated = tier1.slice(shift).concat(tier1.slice(0, shift));
+  return rotated.concat(rest);
+}
+
+function buildRoutePlan(lane, pool, inp) {
+  const estIn = inp ? estimateInputTokens(inp) : 0;
+  const isComplexAuthor = Boolean(
+    inp && ((inp.prompt + '\n' + inp.systemPrompt).includes('[MINDMAP]') || (inp.prompt + '\n' + inp.systemPrompt).includes('[NHANH]'))
+  );
+
   const plans = {
+    // VISION: Độc quyền Gemini (bảo vệ quỹ 400 RPD mạnh)
     vision: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 26000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
     ],
+    // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI]
     priority: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3, maxInTokens: 4800 },
+      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 16000, maxKeys: 4 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 16000, maxKeys: 4 },
-      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
     ],
+    // AUTHOR: Đẩy Mistral (~1B tok/tháng) + Groq (425ms) + Gemini Lite (10K RPD) lên gánh chính
     author: [
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 5 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3 },
-      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 3 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 20000, maxKeys: 3 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
+      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 22000, maxKeys: 3, tier: 1 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 3, tier: 1, maxInTokens: 4200 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
+      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 18000, maxKeys: 3, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 2 },
+      { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2, tier: 3 },
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3, tier: 3 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3, tier: 3 },
     ],
+    // REFLEX: Tốc độ siêu nhanh (< 1s) — Ưu tiên Cloudflare (300 RPM), Groq 20B, Mistral Small, Gemini Lite
     reflex: [
-      { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 3 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4 },
-      { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4 },
-      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 15000, maxKeys: 2 },
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 20000, maxKeys: 2 },
+      { provider: 'cloudflare', model: '@cf/qwen/qwen3-30b-a3b-fp8', timeoutMs: 12000, maxKeys: 2, tier: 1 },
+      { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3, tier: 1, maxInTokens: 4500 },
+      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 14000, maxKeys: 2, tier: 1 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 1 },
+      { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 20000, maxKeys: 2, tier: 3 },
     ],
   };
 
-  const base = plans[lane] || plans.author;
-  return base.filter((step) => pool.providers[step.provider] && pool.providers[step.provider].enabled);
+  let base = (plans[lane] || plans.author).filter((step) => {
+    const p = pool.providers[step.provider];
+    if (!p || !p.enabled) return false;
+    if (inp && step.maxInTokens && estIn > step.maxInTokens) return false;
+    return true;
+  });
+
+  // Với Sketchnote/Mindmap cần cấu trúc sâu & dài, giữ nguyên thứ tự chuẩn không đảo Groq ngắn lên trước
+  if ((lane === 'author' && !isComplexAuthor) || lane === 'reflex') {
+    base = rotatePrimaryWorkhorses(base);
+  }
+  return base;
 }
 
 // ============================================================================
-// 6. PAYLOAD NORMALIZATION & UPSTREAM CALLERS
+// 6. PAYLOAD NORMALIZATION & PROVIDER-AWARE UPSTREAM CALLERS
 // ============================================================================
 function normalizeInputs(body) {
   const systemPrompt = String(body.systemPrompt || body.systemInstruction || body.system || '').trim();
@@ -420,13 +606,14 @@ function normalizeInputs(body) {
     }
   }
 
-  const lane = detectLane({ ...body, prompt, images });
+  const lane = detectLane({ ...body, prompt, systemPrompt, images });
   const rawMax = Number(body.maxOutputTokens || body.maxTokens || 0);
   const floorTokens =
     lane === 'vision' || lane === 'author' ? 6144 : lane === 'priority' ? 4096 : 2400;
-  const maxOutputTokens = rawMax > 0
-    ? Math.max(rawMax, (lane === 'priority' || lane === 'vision' || lane === 'author') ? floorTokens : rawMax)
-    : floorTokens;
+  const maxOutputTokens =
+    rawMax > 0
+      ? Math.max(rawMax, lane === 'priority' || lane === 'vision' || lane === 'author' ? floorTokens : rawMax)
+      : floorTokens;
 
   const temperature =
     typeof body.temperature === 'number' && !Number.isNaN(body.temperature)
@@ -448,6 +635,7 @@ function normalizeInputs(body) {
     maxOutputTokens,
     temperature,
     jsonMode,
+    cacheKeyHint: String(body.cacheKeyHint || '').trim().slice(0, 120),
     stream: Boolean(body.stream),
     noCache: Boolean(body.noCache || body.bypassCache),
     council: Boolean(body.council || String(body.taskType || '').toLowerCase() === 'council'),
@@ -465,9 +653,7 @@ function buildGeminiBody(inp) {
     temperature: inp.temperature,
     maxOutputTokens: inp.maxOutputTokens,
   };
-  if (inp.jsonMode) {
-    genConfig.responseMimeType = 'application/json';
-  }
+  if (inp.jsonMode) genConfig.responseMimeType = 'application/json';
 
   const payload = {
     contents: [{ role: 'user', parts }],
@@ -479,7 +665,35 @@ function buildGeminiBody(inp) {
   return payload;
 }
 
-function buildOpenAIBody(inp, model, stream) {
+function resolveProviderMaxTokens(provider, inp) {
+  const estIn = estimateInputTokens(inp);
+  if (provider === 'groq') {
+    // Khóa an toàn dưới trần 8.000 TPM của Groq Free Tier
+    const safeRoom = Math.max(512, 7400 - estIn);
+    return Math.min(inp.maxOutputTokens, safeRoom, 3200);
+  }
+  if (provider === 'cloudflare') {
+    return Math.min(inp.maxOutputTokens, 3072);
+  }
+  if (provider === 'mistral') {
+    return Math.min(inp.maxOutputTokens, 6144);
+  }
+  return inp.maxOutputTokens;
+}
+
+function buildOpenAIHeaders(provider, apiKey) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`,
+  };
+  if (provider === 'openrouter') {
+    headers['HTTP-Referer'] = 'https://edtech.ducmp89.workers.dev';
+    headers['X-Title'] = 'EduMaster AI OS';
+  }
+  return headers;
+}
+
+function buildOpenAIBody(provider, inp, model, stream) {
   const messages = [];
   if (inp.systemPrompt) messages.push({ role: 'system', content: inp.systemPrompt });
   messages.push({ role: 'user', content: inp.prompt });
@@ -488,16 +702,16 @@ function buildOpenAIBody(inp, model, stream) {
     model,
     messages,
     temperature: inp.temperature,
-    max_tokens: inp.maxOutputTokens,
+    max_tokens: resolveProviderMaxTokens(provider, inp),
     stream: Boolean(stream),
   };
-  if (inp.jsonMode) {
+  if (inp.jsonMode && provider !== 'cloudflare') {
     payload.response_format = { type: 'json_object' };
   }
   return payload;
 }
 
-async function callUpstreamJson(provider, model, apiKey, inp, timeoutMs, pool) {
+async function callUpstreamJson(provider, model, apiKey, keyIdx, inp, timeoutMs, pool) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const t0 = Date.now();
@@ -516,19 +730,21 @@ async function callUpstreamJson(provider, model, apiKey, inp, timeoutMs, pool) {
       const url = pool.providers[provider].url;
       res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(buildOpenAIBody(inp, model, false)),
+        headers: buildOpenAIHeaders(provider, apiKey),
+        body: JSON.stringify(buildOpenAIBody(provider, inp, model, false)),
         signal: ctrl.signal,
       });
     }
 
     const rawText = await res.text();
     if (!res.ok) {
-      return { ok: false, status: res.status, error: rawText.slice(0, 240) };
+      const retryAfterSec = parseRetryAfterSec(
+        res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-requests')
+      );
+      return { ok: false, status: res.status, error: rawText.slice(0, 240), retryAfterSec };
     }
+
+    maybePreemptRateLimit(res.headers, provider, model, keyIdx);
 
     const data = JSON.parse(rawText);
     let text = '';
@@ -550,7 +766,7 @@ async function callUpstreamJson(provider, model, apiKey, inp, timeoutMs, pool) {
     }
 
     if (!text.trim()) {
-      return { ok: false, status: 502, error: 'EMPTY_RESPONSE' };
+      return { ok: false, status: 502, error: 'EMPTY_RESPONSE', retryAfterSec: 0 };
     }
 
     const latencyMs = Date.now() - t0;
@@ -560,13 +776,18 @@ async function callUpstreamJson(provider, model, apiKey, inp, timeoutMs, pool) {
     return { ok: true, text, finishReason, truncated, latencyMs };
   } catch (err) {
     const isAbort = err && err.name === 'AbortError';
-    return { ok: false, status: isAbort ? 408 : 500, error: isAbort ? 'TIMEOUT' : String(err.message || err) };
+    return {
+      ok: false,
+      status: isAbort ? 408 : 500,
+      error: isAbort ? 'TIMEOUT' : String(err.message || err),
+      retryAfterSec: 0,
+    };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool, onChunk) {
+async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutMs, pool, onChunk) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const t0 = Date.now();
@@ -588,21 +809,22 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
       const url = pool.providers[provider].url;
       res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(buildOpenAIBody(inp, model, true)),
+        headers: buildOpenAIHeaders(provider, apiKey),
+        body: JSON.stringify(buildOpenAIBody(provider, inp, model, true)),
         signal: ctrl.signal,
       });
     }
 
     if (!res.ok) {
       const errBody = await res.text();
-      return { ok: false, emittedAny: false, status: res.status, error: errBody.slice(0, 240) };
+      const retryAfterSec = parseRetryAfterSec(
+        res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-requests')
+      );
+      return { ok: false, emittedAny: false, status: res.status, error: errBody.slice(0, 240), retryAfterSec };
     }
 
     clearTimeout(timer);
+    maybePreemptRateLimit(res.headers, provider, model, keyIdx);
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -650,7 +872,7 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
     }
 
     if (!emittedAny) {
-      return { ok: false, emittedAny: false, status: 502, error: 'EMPTY_STREAM' };
+      return { ok: false, emittedAny: false, status: 502, error: 'EMPTY_STREAM', retryAfterSec: 0 };
     }
 
     const latencyMs = Date.now() - t0;
@@ -665,6 +887,7 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
       emittedAny,
       status: isAbort ? 408 : 500,
       error: isAbort ? 'TIMEOUT' : String(err.message || err),
+      retryAfterSec: 0,
     };
   } finally {
     clearTimeout(timer);
@@ -672,8 +895,20 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
 }
 
 // ============================================================================
-// 7. CORE EXECUTION ENGINE (Cache + Singleflight + Rotation + Council)
+// 7. CORE EXECUTION ENGINE (L1+L2 Cache + Singleflight + Rotation + Council)
 // ============================================================================
+function isPersonalizedPrompt(inp) {
+  if (inp.cacheKeyHint) return false;
+  const combined = inp.prompt + '\n' + inp.systemPrompt;
+  return (
+    combined.includes('[CÁC BƯỚC ĐÃ CHỐT') ||
+    combined.includes('HỒ SƠ ĐIỂM YẾU') ||
+    combined.includes('Lịch sử hội thoại') ||
+    combined.includes('Em vừa viết nháp') ||
+    combined.includes('Đáp án học sinh')
+  );
+}
+
 function canCacheRequest(inp) {
   const combined = inp.prompt + '\n' + inp.systemPrompt;
   const isVisualGen = combined.includes('[GEOM]') || combined.includes('[MINDMAP]');
@@ -681,22 +916,35 @@ function canCacheRequest(inp) {
     !inp.noCache &&
     !inp.council &&
     !isVisualGen &&
+    !isPersonalizedPrompt(inp) &&
     inp.images.length === 0 &&
     inp.temperature <= 0.45 &&
     inp.prompt.length >= 12
   );
 }
 
+function resolveCacheTtl(inp) {
+  if (inp.cacheKeyHint) return 604800; // 7 ngày cho tri thức SGK chuẩn hóa
+  if (inp.lane === 'author') return 86400; // 24 giờ
+  return 21600; // 6 giờ
+}
+
 async function computeCacheKey(inp) {
-  const normPrompt = inp.prompt.replace(/\s+/g, ' ').trim();
-  const normSys = inp.systemPrompt.replace(/\s+/g, ' ').trim();
+  if (inp.cacheKeyHint) {
+    const sigHint = `hint|${inp.lane}|${inp.jsonMode ? '1' : '0'}|${inp.cacheKeyHint}`;
+    return `edu:cache:v53:${await sha256Hex(sigHint)}`;
+  }
+  let normPrompt = inp.prompt.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (normPrompt.length < 400) {
+    normPrompt = normPrompt.toLowerCase().replace(/[?!.…]+$/g, '').trim();
+  }
+  const normSys = inp.systemPrompt.normalize('NFC').replace(/\s+/g, ' ').trim();
   const sig = `${inp.lane}|${inp.jsonMode ? '1' : '0'}|${normSys}|${normPrompt}`;
-  const hash = await sha256Hex(sig);
-  return `edu:cache:v52:${hash}`;
+  return `edu:cache:v53:${await sha256Hex(sig)}`;
 }
 
 async function executeRouteJson(inp, pool, customPlan) {
-  const plan = customPlan || buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool);
+  const plan = customPlan || buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool, inp);
   const trace = [];
   let cdSkipped = 0;
 
@@ -711,14 +959,14 @@ async function executeRouteJson(inp, pool, customPlan) {
     let tried = 0;
     for (let i = 0; i < totalKeys && tried < maxTry; i++) {
       const kIdx = (startOffset + i) % totalKeys;
-      const cd = await isSlotCooledDown(pool.redis, step.provider, step.model, kIdx);
+      const cd = isSlotCooledDownLocal(step.provider, step.model, kIdx);
       if (cd) {
         cdSkipped++;
         continue;
       }
 
       tried++;
-      const res = await callUpstreamJson(step.provider, step.model, pCfg.keys[kIdx], inp, step.timeoutMs, pool);
+      const res = await callUpstreamJson(step.provider, step.model, pCfg.keys[kIdx], kIdx, inp, step.timeoutMs, pool);
       if (res.ok) {
         localStats.byProvider[step.provider] = (localStats.byProvider[step.provider] || 0) + 1;
         if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
@@ -738,7 +986,15 @@ async function executeRouteJson(inp, pool, customPlan) {
         };
       }
 
-      const failInfo = await markSlotCooldown(pool.redis, step.provider, step.model, kIdx, res.status, res.error);
+      const failInfo = await markSlotCooldown(
+        pool.redis,
+        step.provider,
+        step.model,
+        kIdx,
+        res.status,
+        res.error,
+        res.retryAfterSec
+      );
       trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
     }
   }
@@ -762,8 +1018,8 @@ async function executeCouncil(inp, pool) {
 
   const secondaryPlan = [
     { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 2 },
-    { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3 },
     { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
+    { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3 },
   ].filter((s) => pool.providers[s.provider]?.enabled);
 
   const [pRes, sRes] = await Promise.all([
@@ -772,7 +1028,13 @@ async function executeCouncil(inp, pool) {
   ]);
 
   if (!pRes.ok && !sRes.ok) {
-    return { ok: false, error: 'COUNCIL_EXHAUSTED', channel: CHANNEL, lane: 'council', trace: [...pRes.trace, ...sRes.trace] };
+    return {
+      ok: false,
+      error: 'COUNCIL_EXHAUSTED',
+      channel: CHANNEL,
+      lane: 'council',
+      trace: [...pRes.trace, ...sRes.trace],
+    };
   }
 
   const winner = pRes.ok ? pRes : sRes;
@@ -787,77 +1049,39 @@ async function executeCouncil(inp, pool) {
   };
 }
 
-async function handleJsonExecution(inp, pool) {
-  if (inp.council) {
-    return executeCouncil(inp, pool);
-  }
-
-  const cacheable = canCacheRequest(inp);
-  const cacheKey = cacheable ? await computeCacheKey(inp) : null;
-
-  if (cacheKey && pool.redis.enabled) {
-    const cachedRaw = await redisCmd(pool.redis, ['GET', cacheKey]);
-    if (cachedRaw) {
-      try {
-        const cached = JSON.parse(cachedRaw);
-        if (cached && cached.text) {
-          localStats.cacheHits++;
-          return {
-            ok: true,
-            text: cached.text,
-            model: cached.model || 'redis-cache',
-            provider: 'cache',
-            originProvider: cached.provider,
-            channel: CHANNEL,
-            lane: 'cache',
-            cached: true,
-            truncated: false,
-            finishReason: 'CACHE_HIT',
-            latencyMs: 15,
-            trace: ['HIT:UPSTASH_REDIS'],
-          };
-        }
-      } catch {}
-    }
-  }
-
-  if (cacheKey && inFlightMap.has(cacheKey)) {
-    localStats.singleflightHits++;
-    const shared = await inFlightMap.get(cacheKey);
-    return { ...shared, trace: [...(shared.trace || []), 'SINGLEFLIGHT_SHARED'] };
-  }
-
-  const runPromise = (async () => {
-    const result = await executeRouteJson(inp, pool);
-    if (result.ok && !result.truncated && cacheKey && pool.redis.enabled) {
-      const ttl = inp.lane === 'author' ? 86400 : 21600;
-      const toStore = JSON.stringify({
-        text: result.text,
-        model: result.model,
-        provider: result.provider,
-        savedAt: Date.now(),
-      });
-      await redisCmd(pool.redis, ['SETEX', cacheKey, String(ttl), toStore]);
-    }
-    return result;
-  })();
-
-  if (cacheKey) {
-    inFlightMap.set(cacheKey, runPromise);
-    runPromise.finally(() => inFlightMap.delete(cacheKey));
-  }
-
-  return runPromise;
-}
-
 // ============================================================================
-// 8. TELEMETRY ENDPOINT (GET /api/ai) — Feeds Admin AI Ops Monitor
+// 8. TELEMETRY ENDPOINT (GET /api/ai) — Compatible with Admin AI Ops Dashboard
 // ============================================================================
 async function handleGetHealth(pool, corsHeaders) {
   const now = Date.now();
+  let redisPing = 'disabled';
+  let dailyStats = null;
+
+  if (pool.redis.enabled) {
+    const res = await redisPipeline(pool.redis, [
+      ['PING'],
+      ['HGETALL', getTodayKey()],
+      ['HGETALL', 'edu:cd:map'],
+    ]);
+    if (Array.isArray(res)) {
+      redisPing = res[0] && res[0].result === 'PONG' ? 'connected' : 'unreachable';
+      if (res[1] && Array.isArray(res[1].result) && res[1].result.length > 0) {
+        dailyStats = {};
+        for (let i = 0; i + 1 < res[1].result.length; i += 2) {
+          dailyStats[res[1].result[i]] = Number(res[1].result[i + 1] || 0);
+        }
+      }
+      if (res[2] && Array.isArray(res[2].result)) {
+        hydrateCooldownHash(res[2].result);
+        lastCdSyncAt = now;
+      }
+    } else {
+      redisPing = 'unreachable';
+    }
+  }
+
   const activeCooldowns = [];
   const badKeys = [];
-
   for (const [k, v] of localCooldown.entries()) {
     if (v.until <= now) {
       localCooldown.delete(k);
@@ -871,14 +1095,25 @@ async function handleGetHealth(pool, corsHeaders) {
     }
   }
 
-  let redisPing = 'disabled';
-  if (pool.redis.enabled) {
-    const pong = await redisCmd(pool.redis, ['PING']);
-    redisPing = pong === 'PONG' ? 'connected' : 'unreachable';
+  // Gộp thống kê ngày từ Redis (bền vững qua cold-start) với RAM isolate
+  const totalReq = Math.max(localStats.requests, (dailyStats && dailyStats.requests) || 0);
+  const totalCache = Math.max(localStats.cacheHits + localStats.l1Hits, (dailyStats && dailyStats.cacheHits) || 0);
+  const totalSf = Math.max(localStats.singleflightHits, (dailyStats && dailyStats.singleflightHits) || 0);
+  const totalRl = Math.max(localStats.rateLimited, (dailyStats && dailyStats.rateLimited) || 0);
+  const totalErr = Math.max(localStats.errors, (dailyStats && dailyStats.errors) || 0);
+
+  const byProvider = { ...localStats.byProvider };
+  if (dailyStats) {
+    for (const [k, v] of Object.entries(dailyStats)) {
+      if (k.startsWith('p:')) {
+        const pName = k.slice(2);
+        byProvider[pName] = Math.max(byProvider[pName] || 0, v);
+      }
+    }
   }
 
-  const savedCalls = localStats.cacheHits + localStats.singleflightHits;
-  const cacheHitRatePct = localStats.requests > 0 ? Math.round((savedCalls / localStats.requests) * 100) : 0;
+  const savedCalls = totalCache + totalSf;
+  const cacheHitRatePct = totalReq > 0 ? Math.round((savedCalls / totalReq) * 100) : 0;
 
   const payload = {
     ok: true,
@@ -895,6 +1130,8 @@ async function handleGetHealth(pool, corsHeaders) {
       gemini: { enabled: pool.providers.gemini.enabled, keyCount: pool.providers.gemini.keys.length },
       mistral: { enabled: pool.providers.mistral.enabled, keyCount: pool.providers.mistral.keys.length },
       groq: { enabled: pool.providers.groq.enabled, keyCount: pool.providers.groq.keys.length },
+      cloudflare: { enabled: pool.providers.cloudflare.enabled, keyCount: pool.providers.cloudflare.keys.length },
+      openrouter: { enabled: pool.providers.openrouter.enabled, keyCount: pool.providers.openrouter.keys.length },
       cerebras: { enabled: pool.providers.cerebras.enabled, keyCount: pool.providers.cerebras.keys.length },
     },
     lanes: {
@@ -905,13 +1142,23 @@ async function handleGetHealth(pool, corsHeaders) {
     },
     poolHealth: {
       badKeys,
+      l1CacheSize: l1Cache.size,
       activeCooldownCount: activeCooldowns.length,
       activeCooldowns: activeCooldowns.slice(0, 15),
       ewmaMs: Object.fromEntries(ewmaLatency.entries()),
     },
     stats: {
-      ...localStats,
+      startedAt: localStats.startedAt,
+      requests: totalReq,
+      l1Hits: localStats.l1Hits,
+      cacheHits: totalCache,
+      singleflightHits: totalSf,
+      rateLimited: totalRl,
+      blockedOrigins: localStats.blockedOrigins,
+      errors: totalErr,
+      byProvider,
       cacheHitRatePct,
+      persistentDaily: Boolean(dailyStats),
     },
   };
 
@@ -945,7 +1192,6 @@ export default async function handler(req) {
     });
   }
 
-  // Shield 1: Origin Guard
   if (!isOriginAllowed(req)) {
     localStats.blockedOrigins++;
     return new Response(JSON.stringify({ ok: false, error: 'ORIGIN_NOT_ALLOWED' }), {
@@ -964,16 +1210,29 @@ export default async function handler(req) {
     });
   }
 
-  // Shield 2: 2-Tier Redis Rate Limit
-  const rl = await checkRateLimit(req, body, pool.redis);
-  if (!rl.allowed) {
+  const inp = normalizeInputs(body);
+  if (!inp.prompt) {
+    return new Response(JSON.stringify({ ok: false, error: 'MISSING_PROMPT' }), {
+      status: 400,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  // Tính cacheKey trước để gộp L2 GET vào chung 1 Redis Pipeline với Rate Limit
+  const cacheable = canCacheRequest(inp);
+  const cacheKey = cacheable ? await computeCacheKey(inp) : null;
+  const l1Hit = cacheKey ? l1Get(cacheKey) : null;
+
+  const entry = await runEntryPipeline(req, body, pool.redis, cacheKey, Boolean(l1Hit));
+  if (!entry.allowed) {
     localStats.rateLimited++;
+    await flushExitPipeline(pool.redis, { statDeltas: { rateLimited: 1 } });
     return new Response(
       JSON.stringify({
         ok: false,
         error: 'RATE_LIMIT_EXCEEDED',
         message: 'Bạn đang gửi yêu cầu quá nhanh, vui lòng chờ 1 phút rồi thử lại!',
-        scope: rl.scope,
+        scope: entry.scope,
       }),
       {
         status: 429,
@@ -987,15 +1246,12 @@ export default async function handler(req) {
     );
   }
 
-  const inp = normalizeInputs(body);
-  if (!inp.prompt) {
-    return new Response(JSON.stringify({ ok: false, error: 'MISSING_PROMPT' }), {
-      status: 400,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' },
-    });
+  localStats.requests++;
+  const cachedHit = l1Hit || entry.l2Cached;
+  if (!l1Hit && entry.l2Cached && cacheKey) {
+    l1Set(cacheKey, entry.l2Cached);
   }
 
-  localStats.requests++;
   const encoder = new TextEncoder();
 
   // BRANCH A: Instant SSE (stream: true)
@@ -1010,27 +1266,36 @@ export default async function handler(req) {
         const pingTimer = setInterval(() => send(': ping\n\n'), 4000);
 
         try {
-          const cacheable = canCacheRequest(inp);
-          const cacheKey = cacheable ? await computeCacheKey(inp) : null;
-          if (cacheKey && pool.redis.enabled) {
-            const cachedRaw = await redisCmd(pool.redis, ['GET', cacheKey]);
-            if (cachedRaw) {
-              try {
-                const cached = JSON.parse(cachedRaw);
-                if (cached && cached.text) {
-                  localStats.cacheHits++;
-                  send(`data: ${JSON.stringify({ text: cached.text, model: cached.model, provider: 'cache', cached: true })}\n\n`);
-                  send(`data: ${JSON.stringify({ done: true, model: cached.model, provider: 'cache', channel: CHANNEL, cached: true, truncated: false })}\n\n`);
-                  send('data: [DONE]\n\n');
-                  return;
-                }
-              } catch {}
-            }
+          if (cachedHit) {
+            const isL1 = Boolean(l1Hit);
+            if (isL1) localStats.l1Hits++;
+            else localStats.cacheHits++;
+            send(`data: ${JSON.stringify({ text: cachedHit.text, model: cachedHit.model, provider: 'cache', cached: true })}\n\n`);
+            send(
+              `data: ${JSON.stringify({
+                done: true,
+                model: cachedHit.model,
+                provider: 'cache',
+                channel: CHANNEL,
+                lane: isL1 ? 'l1-cache' : 'l2-cache',
+                cached: true,
+                truncated: false,
+              })}\n\n`
+            );
+            send('data: [DONE]\n\n');
+            await flushExitPipeline(pool.redis, {
+              expireCmds: entry.expireCmds,
+              statDeltas: { requests: 1, cacheHits: 1 },
+            });
+            return;
           }
 
-          const plan = buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool);
+          const plan = buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool, inp);
           const trace = [];
           let succeeded = false;
+          let winProvider = '';
+          let winModel = '';
+          let cacheWrite = null;
 
           for (const step of plan) {
             const pCfg = pool.providers[step.provider];
@@ -1043,14 +1308,14 @@ export default async function handler(req) {
             let tried = 0;
             for (let i = 0; i < totalKeys && tried < maxTry; i++) {
               const kIdx = (startOffset + i) % totalKeys;
-              const cd = await isSlotCooledDown(pool.redis, step.provider, step.model, kIdx);
-              if (cd) continue;
+              if (isSlotCooledDownLocal(step.provider, step.model, kIdx)) continue;
 
               tried++;
               const res = await callUpstreamStream(
                 step.provider,
                 step.model,
                 pCfg.keys[kIdx],
+                kIdx,
                 inp,
                 step.timeoutMs,
                 pool,
@@ -1059,16 +1324,16 @@ export default async function handler(req) {
 
               if (res.ok) {
                 succeeded = true;
+                winProvider = step.provider;
+                winModel = step.model;
                 localStats.byProvider[step.provider] = (localStats.byProvider[step.provider] || 0) + 1;
-                if (!res.truncated && cacheKey && pool.redis.enabled) {
-                  const ttl = inp.lane === 'author' ? 86400 : 21600;
-                  await redisCmd(pool.redis, [
-                    'SETEX',
-                    cacheKey,
-                    String(ttl),
-                    JSON.stringify({ text: res.text, model: step.model, provider: step.provider, savedAt: Date.now() }),
-                  ]);
+
+                if (!res.truncated && cacheKey) {
+                  const cacheObj = { text: res.text, model: step.model, provider: step.provider, savedAt: Date.now() };
+                  l1Set(cacheKey, cacheObj);
+                  cacheWrite = { key: cacheKey, ttl: resolveCacheTtl(inp), payload: JSON.stringify(cacheObj) };
                 }
+
                 send(
                   `data: ${JSON.stringify({
                     done: true,
@@ -1085,7 +1350,15 @@ export default async function handler(req) {
                 break;
               }
 
-              const failInfo = await markSlotCooldown(pool.redis, step.provider, step.model, kIdx, res.status, res.error);
+              const failInfo = await markSlotCooldown(
+                pool.redis,
+                step.provider,
+                step.model,
+                kIdx,
+                res.status,
+                res.error,
+                res.retryAfterSec
+              );
               trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
 
               if (res.emittedAny) {
@@ -1103,6 +1376,16 @@ export default async function handler(req) {
             send(`data: ${JSON.stringify({ error: 'ALL_PROVIDERS_EXHAUSTED', trace })}\n\n`);
             send('data: [DONE]\n\n');
           }
+
+          const deltas = { requests: 1 };
+          if (winProvider) deltas[`p:${winProvider}`] = 1;
+          else if (!succeeded) deltas.errors = 1;
+
+          await flushExitPipeline(pool.redis, {
+            expireCmds: entry.expireCmds,
+            cacheWrite,
+            statDeltas: deltas,
+          });
         } catch (err) {
           send(`data: ${JSON.stringify({ error: String(err.message || err) })}\n\n`);
           send('data: [DONE]\n\n');
@@ -1121,7 +1404,8 @@ export default async function handler(req) {
         'Cache-Control': 'no-cache, no-transform',
         'X-Edu-Gateway': VERSION,
         'X-Edu-Lane': inp.lane,
-        'X-Edu-RateLimit-Remaining': String(rl.remaining),
+        'X-Edu-Cache': cachedHit ? (l1Hit ? 'L1-HIT' : 'L2-HIT') : 'MISS',
+        'X-Edu-RateLimit-Remaining': String(entry.remaining),
       },
     });
   }
@@ -1137,8 +1421,69 @@ export default async function handler(req) {
       const hbTimer = setInterval(() => enqueue(' \n'), 4000);
 
       try {
-        const result = await handleJsonExecution(inp, pool);
+        let result;
+        let cacheWrite = null;
+        const deltas = { requests: 1 };
+
+        if (cachedHit) {
+          const isL1 = Boolean(l1Hit);
+          if (isL1) localStats.l1Hits++;
+          else localStats.cacheHits++;
+          deltas.cacheHits = 1;
+          result = {
+            ok: true,
+            text: cachedHit.text,
+            model: cachedHit.model || 'cache',
+            provider: 'cache',
+            originProvider: cachedHit.provider,
+            channel: CHANNEL,
+            lane: isL1 ? 'l1-cache' : 'l2-cache',
+            cached: true,
+            truncated: false,
+            finishReason: 'CACHE_HIT',
+            latencyMs: isL1 ? 2 : 15,
+            trace: [isL1 ? 'HIT:L1_RAM' : 'HIT:L2_REDIS'],
+          };
+        } else if (inp.council) {
+          result = await executeCouncil(inp, pool);
+          if (result.ok && result.provider) deltas[`p:${result.provider}`] = 1;
+          else deltas.errors = 1;
+        } else if (cacheKey && inFlightMap.has(cacheKey)) {
+          localStats.singleflightHits++;
+          deltas.singleflightHits = 1;
+          const shared = await inFlightMap.get(cacheKey);
+          result = { ...shared, trace: [...(shared.trace || []), 'SINGLEFLIGHT_SHARED'] };
+        } else {
+          const runPromise = executeRouteJson(inp, pool);
+          if (cacheKey) {
+            inFlightMap.set(cacheKey, runPromise);
+            runPromise.finally(() => inFlightMap.delete(cacheKey));
+          }
+          result = await runPromise;
+
+          if (result.ok) {
+            if (result.provider) deltas[`p:${result.provider}`] = 1;
+            if (!result.truncated && cacheKey) {
+              const cacheObj = {
+                text: result.text,
+                model: result.model,
+                provider: result.provider,
+                savedAt: Date.now(),
+              };
+              l1Set(cacheKey, cacheObj);
+              cacheWrite = { key: cacheKey, ttl: resolveCacheTtl(inp), payload: JSON.stringify(cacheObj) };
+            }
+          } else {
+            deltas.errors = 1;
+          }
+        }
+
         enqueue(JSON.stringify(result));
+        await flushExitPipeline(pool.redis, {
+          expireCmds: entry.expireCmds,
+          cacheWrite,
+          statDeltas: deltas,
+        });
       } catch (err) {
         enqueue(JSON.stringify({ ok: false, error: String(err.message || err), channel: CHANNEL }));
       } finally {
@@ -1156,7 +1501,8 @@ export default async function handler(req) {
       'Cache-Control': 'no-store',
       'X-Edu-Gateway': VERSION,
       'X-Edu-Lane': inp.lane,
-      'X-Edu-RateLimit-Remaining': String(rl.remaining),
+      'X-Edu-Cache': cachedHit ? (l1Hit ? 'L1-HIT' : 'L2-HIT') : 'MISS',
+      'X-Edu-RateLimit-Remaining': String(entry.remaining),
     },
   });
 }
