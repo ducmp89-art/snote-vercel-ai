@@ -10,7 +10,7 @@ export const config = {
 };
 
 const VERSION = 'V5.3.4';
-const CHANNEL = 'vercel-sin1-v5.3.3';
+const CHANNEL = 'vercel-sin1-v5.3.4';
 let laneRrCounter = Date.now() % 97;
 
 const DEFAULT_ALLOWED_HOSTS = [
