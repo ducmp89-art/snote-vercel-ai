@@ -11,8 +11,8 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.2';
-const CHANNEL = 'vercel-sin1-v5.2';
+const VERSION = 'V5.2.1';
+const CHANNEL = 'vercel-sin1-v5.2.1';
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -335,21 +335,23 @@ function recordEwma(provider, model, ms) {
 function detectLane(body) {
   const task = String(body.taskType || body.task || '').toLowerCase();
   const prompt = String(body.prompt || '');
+  const sys = String(body.systemPrompt || body.systemInstruction || body.system || '');
+  const combined = prompt + '\n' + sys;
   const hasImages = Array.isArray(body.images) && body.images.length > 0;
 
   if (hasImages || task === 'vision_ocr') return 'vision';
   if (body.council === true || task === 'council') return 'council';
 
   const isHardTag =
-    prompt.includes('[GEOM]') ||
-    prompt.includes('[CHAM]') ||
-    prompt.includes('[TRONGTAI]') ||
-    prompt.includes('[QA]') ||
-    prompt.includes('[SUA]') ||
-    prompt.includes('[PHUCKHAO]');
+    combined.includes('[GEOM]') ||
+    combined.includes('[CHAM]') ||
+    combined.includes('[TRONGTAI]') ||
+    combined.includes('[QA]') ||
+    combined.includes('[SUA]') ||
+    combined.includes('[PHUCKHAO]');
 
   if (task === 'deep_reasoning' || isHardTag) return 'priority';
-  if (task === 'heavy_author' || prompt.length > 2600) return 'author';
+  if (task === 'heavy_author' || combined.includes('[MINDMAP]') || prompt.length > 2600) return 'author';
   if (task === 'fast_json' || task === 'reflex' || task === 'pet') return 'reflex';
   return 'author';
 }
@@ -422,7 +424,9 @@ function normalizeInputs(body) {
   const rawMax = Number(body.maxOutputTokens || body.maxTokens || 0);
   const floorTokens =
     lane === 'vision' || lane === 'author' ? 6144 : lane === 'priority' ? 4096 : 2400;
-  const maxOutputTokens = rawMax > 0 ? Math.max(rawMax, lane === 'priority' || lane === 'vision' ? floorTokens : rawMax) : floorTokens;
+  const maxOutputTokens = rawMax > 0
+    ? Math.max(rawMax, (lane === 'priority' || lane === 'vision' || lane === 'author') ? floorTokens : rawMax)
+    : floorTokens;
 
   const temperature =
     typeof body.temperature === 'number' && !Number.isNaN(body.temperature)
@@ -534,7 +538,10 @@ async function callUpstreamJson(provider, model, apiKey, inp, timeoutMs, pool) {
       const cand = data.candidates && data.candidates[0];
       finishReason = (cand && cand.finishReason) || 'STOP';
       if (cand && cand.content && Array.isArray(cand.content.parts)) {
-        text = cand.content.parts.map((p) => p.text || '').join('');
+        text = cand.content.parts
+          .filter((p) => p && !p.thought)
+          .map((p) => p.text || '')
+          .join('');
       }
     } else {
       const choice = data.choices && data.choices[0];
@@ -622,7 +629,10 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
             const cand = obj.candidates && obj.candidates[0];
             if (cand && cand.finishReason) finishReason = cand.finishReason;
             if (cand && cand.content && Array.isArray(cand.content.parts)) {
-              delta = cand.content.parts.map((p) => p.text || '').join('');
+              delta = cand.content.parts
+                .filter((p) => p && !p.thought)
+                .map((p) => p.text || '')
+                .join('');
             }
           } else {
             const choice = obj.choices && obj.choices[0];
@@ -665,9 +675,12 @@ async function callUpstreamStream(provider, model, apiKey, inp, timeoutMs, pool,
 // 7. CORE EXECUTION ENGINE (Cache + Singleflight + Rotation + Council)
 // ============================================================================
 function canCacheRequest(inp) {
+  const combined = inp.prompt + '\n' + inp.systemPrompt;
+  const isVisualGen = combined.includes('[GEOM]') || combined.includes('[MINDMAP]');
   return (
     !inp.noCache &&
     !inp.council &&
+    !isVisualGen &&
     inp.images.length === 0 &&
     inp.temperature <= 0.45 &&
     inp.prompt.length >= 12
