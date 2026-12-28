@@ -9,8 +9,8 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.3';
-const CHANNEL = 'vercel-sin1-v5.3.1';
+const VERSION = 'V5.3.2';
+const CHANNEL = 'vercel-sin1-v5.3.2';
 
 const DEFAULT_ALLOWED_HOSTS = [
   'edtech.ducmp89.workers.dev',
@@ -426,6 +426,7 @@ async function markSlotCooldown(redisCfg, provider, model, keyIdx, status, errMs
     until: Date.now() + info.sec * 1000,
     reason: info.reason,
     code: status || 0,
+    err: String(errMsg || '').replace(/\s+/g, ' ').trim().slice(0, 80),
   };
   const k = cdKey(provider, model, keyIdx);
   localCooldown.set(k, entry);
@@ -548,7 +549,7 @@ function buildRoutePlan(lane, pool, inp) {
       { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 3, tier: 1, maxInTokens: 4200 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
       { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 18000, maxKeys: 3, tier: 2 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 1 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 2 },
       { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2, tier: 3 },
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3, tier: 3 },
@@ -642,18 +643,25 @@ function normalizeInputs(body) {
   };
 }
 
-function buildGeminiBody(inp) {
+function buildGeminiBody(inp, model) {
   const parts = [];
   for (const img of inp.images) {
     parts.push({ inline_data: { mime_type: img.mimeType, data: img.data } });
   }
   parts.push({ text: inp.prompt });
 
+  const isGemini3Flash = String(model || '').includes('gemini-3-flash');
+  const isGeom = (inp.prompt + '\n' + inp.systemPrompt).includes('[GEOM]');
+  const safeTemp = isGemini3Flash && inp.temperature < 0.2 ? 0.2 : inp.temperature;
+
   const genConfig = {
-    temperature: inp.temperature,
+    temperature: safeTemp,
     maxOutputTokens: inp.maxOutputTokens,
   };
   if (inp.jsonMode) genConfig.responseMimeType = 'application/json';
+  if (isGemini3Flash && isGeom) {
+    genConfig.thinkingConfig = { thinkingBudget: 2048 };
+  }
 
   const payload = {
     contents: [{ role: 'user', parts }],
@@ -695,7 +703,15 @@ function buildOpenAIHeaders(provider, apiKey) {
 
 function buildOpenAIBody(provider, inp, model, stream) {
   const messages = [];
-  if (inp.systemPrompt) messages.push({ role: 'system', content: inp.systemPrompt });
+  let sysText = inp.systemPrompt || '';
+  const useJsonObj = Boolean(inp.jsonMode && provider !== 'cloudflare');
+
+  // API OpenAI/Groq bắt buộc prompt hoặc system phải có chữ "json" khi bật json_object
+  if (useJsonObj && !/json/i.test(sysText + ' ' + inp.prompt)) {
+    sysText = sysText ? `${sysText}\nReturn valid JSON.` : 'Return valid JSON.';
+  }
+
+  if (sysText) messages.push({ role: 'system', content: sysText });
   messages.push({ role: 'user', content: inp.prompt });
 
   const payload = {
@@ -705,7 +721,7 @@ function buildOpenAIBody(provider, inp, model, stream) {
     max_tokens: resolveProviderMaxTokens(provider, inp),
     stream: Boolean(stream),
   };
-  if (inp.jsonMode && provider !== 'cloudflare') {
+  if (useJsonObj) {
     payload.response_format = { type: 'json_object' };
   }
   return payload;
@@ -723,7 +739,7 @@ async function callUpstreamJson(provider, model, apiKey, keyIdx, inp, timeoutMs,
       res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildGeminiBody(inp)),
+        body: JSON.stringify(buildGeminiBody(inp, model)),
         signal: ctrl.signal,
       });
     } else {
@@ -1091,7 +1107,7 @@ async function handleGetHealth(pool, corsHeaders) {
     if (k.includes(':__BADKEY__:')) {
       badKeys.push({ key: k.replace(':__BADKEY__:', ':'), reason: v.reason, remSec });
     } else {
-      activeCooldowns.push({ slot: k, reason: v.reason, remSec });
+      activeCooldowns.push({ slot: k, reason: v.reason, remSec, err: v.err || '' });
     }
   }
 
