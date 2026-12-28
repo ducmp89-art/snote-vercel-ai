@@ -1,7 +1,7 @@
 /**
  * EduMaster AI OS — Gateway V5.3.3 (Vercel Edge SIN1)
  * Multi-Brain Adaptive Router • 2-Tier Cache (L1 LRU + L2 Redis) • Truncation Guard
- * Free-Tier Providers (No Credit Card): Gemini • Mistral • Groq • Cloudflare Workers AI • OpenRouter
+ * Free-Tier Providers (No Credit Card): Gemini • Nvidia • Groq • Cloudflare Workers AI • OpenRouter
  */
 
 export const config = {
@@ -120,7 +120,7 @@ function parseKeys(raw) {
 
 function getPoolConfig() {
   const geminiKeys = parseKeys(process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS);
-  const mistralKeys = parseKeys(process.env.MISTRAL_API_KEY);
+  const nvidiaKeys = parseKeys(process.env.NVIDIA_API_KEY || process.env.NVIDIA_API_KEYS);
   const groqKeys = parseKeys(process.env.GROQ_API_KEY);
   const cerebrasKeys = parseKeys(process.env.CEREBRAS_API_KEY);
   const openrouterKeys = parseKeys(process.env.OPENROUTER_API_KEY);
@@ -135,10 +135,10 @@ function getPoolConfig() {
   return {
     providers: {
       gemini: { keys: geminiKeys, enabled: geminiKeys.length > 0 },
-      mistral: {
-        keys: mistralKeys,
-        enabled: mistralKeys.length > 0,
-        url: 'https://api.mistral.ai/v1/chat/completions',
+      nvidia: {
+        keys: nvidiaKeys,
+        enabled: nvidiaKeys.length > 0,
+        url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       },
       groq: {
         keys: groqKeys,
@@ -407,7 +407,7 @@ function classifyFailure(status, errMsg, retryAfterSec) {
     return { reason: `AUTH_${status}`, sec: 1800, badKey: true };
   }
   if (status === 402) {
-    return { reason: 'BILLING_402', sec: 1800, badKey: false };
+    return { reason: 'BILLING_402', sec: 3600, badKey: true };
   }
   if (status === 404 || (status === 400 && (msg.includes('api key') || msg.includes('invalid') || msg.includes('not found')))) {
     return { reason: `INVALID_${status}`, sec: 1800, badKey: msg.includes('api key') };
@@ -569,6 +569,7 @@ function buildRoutePlan(lane, pool, inp) {
       if (prefModel.startsWith('@cf/')) targetProv = 'cloudflare';
       else if (prefModel.startsWith('gemini-')) targetProv = 'gemini';
       else if (prefModel.startsWith('openai/')) targetProv = 'groq';
+      else if (prefModel.startsWith('nvidia/') || prefModel.startsWith('deepseek-ai/')) targetProv = 'nvidia';
     }
     const pCfg = targetProv ? pool.providers[targetProv] : null;
     if (pCfg && pCfg.enabled) {
@@ -577,7 +578,7 @@ function buildRoutePlan(lane, pool, inp) {
   }
 
   const plans = {
-    // VISION: Độc quyền Gemini (đưa gemini-4-hydrogen xuống cuối tránh kẹt timeout 26s ở sin1)
+    // VISION: Độc quyền Gemini
     vision: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
@@ -587,32 +588,32 @@ function buildRoutePlan(lane, pool, inp) {
     // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù
     priority: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 3, maxInTokens: 3200 },
-      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 16000, maxKeys: 4 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 16000, maxKeys: 4 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
+      { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 22000, maxKeys: 2 },
       { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 4 },
+      { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 24000, maxKeys: 2 },
+      { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2 },
     ],
-    // AUTHOR: Giảng bài sư phạm, S-Note, [MINDMAP] & Kiểm định đề fast_json (chỉ dùng model lớn chuẩn học thuật)
+    // AUTHOR: Giảng bài sư phạm SGK, S-Note, [MINDMAP] & Kiểm định đề fast_json
     author: [
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
-      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 3, tier: 1, maxInTokens: 2800 },
-      { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 22000, maxKeys: 3, tier: 1 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4, tier: 1 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2, tier: 2 },
-      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 18000, maxKeys: 3, tier: 2 },
+      { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 22000, maxKeys: 2, tier: 2 },
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 24000, maxKeys: 2, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/qwen/qwen3.8-27b', timeoutMs: 24000, maxKeys: 2, tier: 2 },
       { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2, tier: 3 },
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 24000, maxKeys: 3, tier: 3 },
       { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 3, tier: 3 },
+      { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 16000, maxKeys: 2, tier: 3, maxInTokens: 2800 },
     ],
-    // REFLEX: Phản xạ giao diện & Linh thú 3D (< 0.8s) — Cloudflare (300 RPM) & Groq 20B gánh chủ lực
+    // REFLEX: Phản xạ giao diện & Linh thú 3D (< 0.8s) — Cloudflare & Groq 20B gánh 100% tuyến đầu
     reflex: [
       { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 12000, maxKeys: 2, tier: 1 },
       { provider: 'groq', model: 'openai/gpt-oss-20b', timeoutMs: 12000, maxKeys: 3, tier: 1, maxInTokens: 4200 },
-      { provider: 'mistral', model: 'mistral-small-latest', timeoutMs: 14000, maxKeys: 2, tier: 2 },
+      { provider: 'cloudflare', model: '@cf/aisingapore/gemma-sea-lion-v4-27b-it', timeoutMs: 14000, maxKeys: 2, tier: 2 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 2 },
       { provider: 'cerebras', model: 'qwen-3.8-27b', timeoutMs: 12000, maxKeys: 2, tier: 2 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 15000, maxKeys: 2, tier: 2 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 12000, maxKeys: 4, tier: 3 },
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 20000, maxKeys: 2, tier: 3 },
     ],
@@ -678,7 +679,7 @@ function normalizeInputs(body) {
     String(body.taskType || '').toLowerCase() === 'fast_json';
 
   const rawPrefProv = String(body.preferredProvider || '').trim().toLowerCase();
-  const preferredProvider = ['gemini', 'groq', 'cloudflare', 'mistral', 'openrouter', 'cerebras'].includes(rawPrefProv)
+  const preferredProvider = ['gemini', 'groq', 'cloudflare', 'nvidia', 'openrouter', 'cerebras'].includes(rawPrefProv)
     ? rawPrefProv
     : '';
   const preferredModel = String(body.preferredModel || '')
@@ -743,7 +744,7 @@ function resolveProviderMaxTokens(provider, inp) {
   if (provider === 'cloudflare') {
     return Math.min(inp.maxOutputTokens, 3072);
   }
-  if (provider === 'mistral') {
+  if (provider === 'nvidia') {
     return Math.min(inp.maxOutputTokens, 6144);
   }
   return inp.maxOutputTokens;
@@ -785,7 +786,7 @@ function buildOpenAIBody(provider, inp, model, stream) {
     payload.response_format = { type: 'json_object' };
   }
   // Ngăn dòng gpt-oss trên Groq đốt hết quỹ max_tokens vào chuỗi suy nghĩ ngầm ở làn author/reflex
-  if (provider === 'groq' && /^openai\/gpt-oss-/i.test(String(model || '')) && inp.lane !== 'priority') {
+  if (provider === 'groq' && /^openai\/gpt-oss-/i.test(String(model || '')) && inp.lane === 'reflex') {
     payload.reasoning_effort = 'low';
   }
   return payload;
@@ -1136,9 +1137,9 @@ async function executeCouncil(inp, pool) {
   ].filter((s) => pool.providers[s.provider]?.enabled);
 
   const secondaryPlan = [
-    { provider: 'groq', model: 'openai/gpt-oss-120b', timeoutMs: 18000, maxKeys: 2 },
-    { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 18000, maxKeys: 2 },
-    { provider: 'mistral', model: 'mistral-medium-latest', timeoutMs: 20000, maxKeys: 2 },
+    { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 22000, maxKeys: 2 },
+    { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 24000, maxKeys: 2 },
+    { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2 },
   ].filter((s) => pool.providers[s.provider]?.enabled);
 
   const [pRes, sRes] = await Promise.all([
@@ -1247,7 +1248,7 @@ async function handleGetHealth(pool, corsHeaders) {
     },
     providers: {
       gemini: { enabled: pool.providers.gemini.enabled, keyCount: pool.providers.gemini.keys.length },
-      mistral: { enabled: pool.providers.mistral.enabled, keyCount: pool.providers.mistral.keys.length },
+      nvidia: { enabled: pool.providers.nvidia.enabled, keyCount: pool.providers.nvidia.keys.length },
       groq: { enabled: pool.providers.groq.enabled, keyCount: pool.providers.groq.keys.length },
       cloudflare: { enabled: pool.providers.cloudflare.enabled, keyCount: pool.providers.cloudflare.keys.length },
       openrouter: { enabled: pool.providers.openrouter.enabled, keyCount: pool.providers.openrouter.keys.length },
@@ -1372,6 +1373,12 @@ export default async function handler(req) {
   }
 
   const encoder = new TextEncoder();
+  const isCacheTrusted = (lane, provider, model) => {
+    if (lane === 'reflex') return true;
+    if (provider === 'gemini') return true;
+    if (provider === 'cloudflare' && model === '@cf/google/gemma-4-26b-a4b-it') return true;
+    return false;
+  };
 
   // BRANCH A: Instant SSE (stream: true)
   if (inp.stream) {
@@ -1447,7 +1454,7 @@ export default async function handler(req) {
                 winModel = step.model;
                 localStats.byProvider[step.provider] = (localStats.byProvider[step.provider] || 0) + 1;
 
-                if (!res.truncated && cacheKey) {
+                if (!res.truncated && cacheKey && isCacheTrusted(inp.lane, step.provider, step.model)) {
                   const cacheObj = { text: res.text, model: step.model, provider: step.provider, savedAt: Date.now() };
                   l1Set(cacheKey, cacheObj);
                   cacheWrite = { key: cacheKey, ttl: resolveCacheTtl(inp), payload: JSON.stringify(cacheObj) };
@@ -1582,7 +1589,7 @@ export default async function handler(req) {
 
           if (result.ok) {
             if (result.provider) deltas[`p:${result.provider}`] = 1;
-            if (!result.truncated && cacheKey) {
+            if (!result.truncated && cacheKey && isCacheTrusted(inp.lane, result.provider, result.model)) {
               const cacheObj = {
                 text: result.text,
                 model: result.model,
