@@ -560,7 +560,21 @@ function rotatePrimaryWorkhorses(steps, pool, preferredProvider, advanceCounter)
 function buildRoutePlan(lane, pool, inp) {
   const estIn = inp ? estimateInputTokens(inp) : 0;
   const prefProv = inp ? inp.preferredProvider : '';
+  const prefModel = inp ? inp.preferredModel : '';
   const isRealRequest = Boolean(inp);
+
+  if (prefModel) {
+    let targetProv = prefProv;
+    if (!targetProv) {
+      if (prefModel.startsWith('@cf/')) targetProv = 'cloudflare';
+      else if (prefModel.startsWith('gemini-')) targetProv = 'gemini';
+      else if (prefModel.startsWith('openai/')) targetProv = 'groq';
+    }
+    const pCfg = targetProv ? pool.providers[targetProv] : null;
+    if (pCfg && pCfg.enabled) {
+      return [{ provider: targetProv, model: prefModel, timeoutMs: 24000, maxKeys: 3, tier: 1 }];
+    }
+  }
 
   const plans = {
     // VISION: Độc quyền Gemini (đưa gemini-4-hydrogen xuống cuối tránh kẹt timeout 26s ở sin1)
@@ -667,6 +681,10 @@ function normalizeInputs(body) {
   const preferredProvider = ['gemini', 'groq', 'cloudflare', 'mistral', 'openrouter', 'cerebras'].includes(rawPrefProv)
     ? rawPrefProv
     : '';
+  const preferredModel = String(body.preferredModel || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._:@/-]/g, '')
+    .slice(0, 120);
 
   return {
     prompt,
@@ -677,9 +695,10 @@ function normalizeInputs(body) {
     temperature,
     jsonMode,
     preferredProvider,
+    preferredModel,
     cacheKeyHint: String(body.cacheKeyHint || '').trim().slice(0, 120),
     stream: Boolean(body.stream),
-    noCache: Boolean(body.noCache || body.bypassCache || preferredProvider),
+    noCache: Boolean(body.noCache || body.bypassCache || preferredProvider || preferredModel),
     council: Boolean(body.council || String(body.taskType || '').toLowerCase() === 'council'),
   };
 }
@@ -1036,7 +1055,7 @@ async function executeRouteJson(inp, pool, customPlan) {
       if (res.ok) {
         // KHIÊN CHỐNG CỤT CÂU (Truncation Guard): nếu chạm trần max_tokens, giữ làm bản dự phòng
         // và tự nhảy sang model/provider kế tiếp có trần token rộng hơn (trừ khi Admin khóa cứng preferredProvider)
-        if (res.truncated && !inp.preferredProvider) {
+        if (res.truncated && !inp.preferredProvider && !inp.preferredModel) {
           trace.push(`TRUNCATED_RETRY:${step.provider}:${step.model}:k${kIdx + 1}:${res.text.length}ch`);
           if (!bestTruncatedFallback || res.text.length > bestTruncatedFallback.res.text.length) {
             bestTruncatedFallback = { res, step, kIdx };
