@@ -593,6 +593,7 @@ function buildRoutePlan(lane, pool, inp) {
     // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù, deep_reasoning
     priority: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 28000, maxKeys: 11 },
+      { provider: 'gemini', model: 'gemini-helium', timeoutMs: 30000, maxKeys: 11 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 20000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 20000, maxKeys: 5 },
       { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 24000, maxKeys: 2 },
@@ -1055,11 +1056,13 @@ async function executeRouteJson(inp, pool, customPlan) {
     const maxTry = Math.min(totalKeys, step.maxKeys || 4);
     const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
     const isHeavyJson = inp.lane === 'priority' || inp.lane === 'council' || (inp.maxOutputTokens && inp.maxOutputTokens >= 4096);
-    const effectiveTimeout = (isHeavyJson && step.provider === 'gemini' && step.model === 'gemini-3-flash-preview')
+    const isTopReasoning = step.provider === 'gemini' && (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-helium');
+    const effectiveTimeout = (isHeavyJson && isTopReasoning)
       ? Math.max(step.timeoutMs, 52000)
       : (isHeavyJson ? Math.max(step.timeoutMs, 35000) : step.timeoutMs);
 
     let tried = 0;
+    let model503Count = 0;
     let truncatedOnThisModel = false;
 
     for (let i = 0; i < totalKeys && tried < maxTry; i++) {
@@ -1112,6 +1115,10 @@ async function executeRouteJson(inp, pool, customPlan) {
         res.retryAfterSec
       );
       trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
+      if (failInfo.reason === 'HTTP_503' || res.status === 503) {
+        model503Count++;
+        if (model503Count >= 2) break;
+      }
       if (failInfo.reason === 'TIMEOUT') break;
     }
 
@@ -1452,6 +1459,7 @@ export default async function handler(req) {
             const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
 
             let tried = 0;
+            let model503Count = 0;
             for (let i = 0; i < totalKeys && tried < maxTry; i++) {
               const kIdx = (startOffset + i) % totalKeys;
               if (isSlotCooledDownLocal(step.provider, step.model, kIdx)) continue;
@@ -1480,6 +1488,7 @@ export default async function handler(req) {
                   cacheWrite = { key: cacheKey, ttl: resolveCacheTtl(inp), payload: JSON.stringify(cacheObj) };
                 }
 
+                trace.push(`OK:${step.provider}:${step.model}:k${kIdx + 1}:${res.latencyMs}ms`);
                 send(
                   `data: ${JSON.stringify({
                     done: true,
@@ -1491,6 +1500,7 @@ export default async function handler(req) {
                     truncated: res.truncated,
                     finishReason: res.finishReason,
                     latencyMs: res.latencyMs,
+                    trace,
                   })}\n\n`
                 );
                 send('data: [DONE]\n\n');
@@ -1510,9 +1520,13 @@ export default async function handler(req) {
 
               if (res.emittedAny) {
                 succeeded = true;
-                send(`data: ${JSON.stringify({ done: true, truncated: true, finishReason: failInfo.reason, error: failInfo.reason })}\n\n`);
+                send(`data: ${JSON.stringify({ done: true, truncated: true, finishReason: failInfo.reason, error: failInfo.reason, trace })}\n\n`);
                 send('data: [DONE]\n\n');
                 break;
+              }
+              if (failInfo.reason === 'HTTP_503' || res.status === 503) {
+                model503Count++;
+                if (model503Count >= 2) break;
               }
               if (failInfo.reason === 'TIMEOUT') break;
             }
