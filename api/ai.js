@@ -1515,9 +1515,9 @@ export default async function handler(req) {
                 break;
               }
               if (failInfo.reason === 'TIMEOUT') break;
-              }
             }
             if (succeeded) break;
+          }
           }
 
           if (!succeeded) {
