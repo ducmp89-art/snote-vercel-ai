@@ -1518,8 +1518,7 @@ export default async function handler(req) {
             }
             if (succeeded) break;
           }
-          }
-
+        
           if (!succeeded) {
             localStats.errors++;
             send(`data: ${JSON.stringify({ error: 'ALL_PROVIDERS_EXHAUSTED', trace })}\n\n`);
