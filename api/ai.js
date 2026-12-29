@@ -925,6 +925,38 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
     const decoder = new TextDecoder();
     let buffer = '';
 
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payloadStr = line.slice(5).trim();
+      if (!payloadStr || payloadStr === '[DONE]') return;
+
+      try {
+        const obj = JSON.parse(payloadStr);
+        let delta = '';
+        if (provider === 'gemini') {
+          const cand = obj.candidates && obj.candidates[0];
+          if (cand && cand.finishReason) finishReason = cand.finishReason;
+          if (cand && cand.content && Array.isArray(cand.content.parts)) {
+            delta = cand.content.parts
+              .filter((p) => p && !p.thought)
+              .map((p) => p.text || '')
+              .join('');
+          }
+        } else {
+          const choice = obj.choices && obj.choices[0];
+          if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+          delta = (choice && choice.delta && choice.delta.content) || '';
+        }
+
+        if (delta) {
+          emittedAny = true;
+          fullText += delta;
+          onChunk(delta);
+        }
+      } catch {}
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -935,35 +967,14 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
       buffer = lines.pop() || '';
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payloadStr = line.slice(5).trim();
-        if (!payloadStr || payloadStr === '[DONE]') continue;
+        processLine(rawLine);
+      }
+    }
 
-        try {
-          const obj = JSON.parse(payloadStr);
-          let delta = '';
-          if (provider === 'gemini') {
-            const cand = obj.candidates && obj.candidates[0];
-            if (cand && cand.finishReason) finishReason = cand.finishReason;
-            if (cand && cand.content && Array.isArray(cand.content.parts)) {
-              delta = cand.content.parts
-                .filter((p) => p && !p.thought)
-                .map((p) => p.text || '')
-                .join('');
-            }
-          } else {
-            const choice = obj.choices && obj.choices[0];
-            if (choice && choice.finish_reason) finishReason = choice.finish_reason;
-            delta = (choice && choice.delta && choice.delta.content) || '';
-          }
-
-          if (delta) {
-            emittedAny = true;
-            fullText += delta;
-            onChunk(delta);
-          }
-        } catch {}
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) {
+        processLine(rawLine);
       }
     }
 
@@ -1402,6 +1413,9 @@ export default async function handler(req) {
   const encoder = new TextEncoder();
   const isCacheTrusted = (lane, provider, model) => {
     if (lane === 'reflex') return true;
+    if (lane === 'priority' || lane === 'council') {
+      return provider === 'gemini' && (model === 'gemini-3-flash-preview' || model === 'gemini-helium');
+    }
     if (provider === 'gemini') return true;
     if (provider === 'cloudflare' && model === '@cf/google/gemma-4-26b-a4b-it') return true;
     return false;
@@ -1445,6 +1459,7 @@ export default async function handler(req) {
 
           const plan = buildRoutePlan(inp.lane === 'council' ? 'priority' : inp.lane, pool, inp);
           const trace = [];
+          let cdSkipped = 0;
           let succeeded = false;
           let winProvider = '';
           let winModel = '';
@@ -1457,12 +1472,26 @@ export default async function handler(req) {
             const totalKeys = pCfg.keys.length;
             const maxTry = Math.min(totalKeys, step.maxKeys || 4);
             const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
+            const isHeavySse =
+              inp.lane === 'priority' ||
+              inp.lane === 'council' ||
+              (inp.maxOutputTokens && inp.maxOutputTokens >= 4096) ||
+              inp.prompt.length >= 2500;
+            const isTopReasoning =
+              step.provider === 'gemini' &&
+              (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-helium');
+            const effectiveTimeout = (isHeavySse && isTopReasoning)
+              ? Math.max(step.timeoutMs, 52000)
+              : (isHeavySse ? Math.max(step.timeoutMs, 35000) : step.timeoutMs);
 
             let tried = 0;
             let model503Count = 0;
             for (let i = 0; i < totalKeys && tried < maxTry; i++) {
               const kIdx = (startOffset + i) % totalKeys;
-              if (isSlotCooledDownLocal(step.provider, step.model, kIdx)) continue;
+              if (isSlotCooledDownLocal(step.provider, step.model, kIdx)) {
+                cdSkipped++;
+                continue;
+              }
 
               tried++;
               const res = await callUpstreamStream(
@@ -1471,7 +1500,7 @@ export default async function handler(req) {
                 pCfg.keys[kIdx],
                 kIdx,
                 inp,
-                step.timeoutMs,
+                effectiveTimeout,
                 pool,
                 (delta) => send(`data: ${JSON.stringify({ text: delta })}\n\n`)
               );
@@ -1488,6 +1517,7 @@ export default async function handler(req) {
                   cacheWrite = { key: cacheKey, ttl: resolveCacheTtl(inp), payload: JSON.stringify(cacheObj) };
                 }
 
+                if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
                 trace.push(`OK:${step.provider}:${step.model}:k${kIdx + 1}:${res.latencyMs}ms`);
                 send(
                   `data: ${JSON.stringify({
@@ -1520,7 +1550,22 @@ export default async function handler(req) {
 
               if (res.emittedAny) {
                 succeeded = true;
-                send(`data: ${JSON.stringify({ done: true, truncated: true, finishReason: failInfo.reason, error: failInfo.reason, trace })}\n\n`);
+                winProvider = step.provider;
+                winModel = step.model;
+                if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
+                send(
+                  `data: ${JSON.stringify({
+                    done: true,
+                    model: step.model,
+                    provider: step.provider,
+                    channel: CHANNEL,
+                    lane: inp.lane,
+                    cached: false,
+                    truncated: true,
+                    finishReason: failInfo.reason,
+                    trace,
+                  })}\n\n`
+                );
                 send('data: [DONE]\n\n');
                 break;
               }
@@ -1532,9 +1577,10 @@ export default async function handler(req) {
             }
             if (succeeded) break;
           }
-        
+
           if (!succeeded) {
             localStats.errors++;
+            if (cdSkipped > 0) trace.push(`COOLDOWN_SKIP:${cdSkipped}`);
             send(`data: ${JSON.stringify({ error: 'ALL_PROVIDERS_EXHAUSTED', trace })}\n\n`);
             send('data: [DONE]\n\n');
           }
