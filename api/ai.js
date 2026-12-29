@@ -415,17 +415,22 @@ function classifyFailure(status, errMsg, retryAfterSec) {
   if (status === 429) {
     const isRpd =
       msg.includes('per day') ||
+      msg.includes('perday') ||
+      msg.includes('per_day') ||
       msg.includes('daily') ||
       msg.includes('rpd') ||
-      msg.includes('quota exceeded') ||
       msg.includes('limit: 20') ||
+      msg.includes('limit: 500') ||
       msg.includes('tokens per day');
-    const baseSec = isRpd ? 900 : 35;
-    const sec = retryAfterSec > 0 ? Math.min(1800, Math.max(15, retryAfterSec)) : baseSec;
-    return { reason: isRpd ? '429_RPD' : '429_RPM', sec, badKey: false };
+    if (isRpd) {
+      const sec = Math.max(900, Math.min(1800, retryAfterSec || 900));
+      return { reason: '429_RPD', sec, badKey: false };
+    }
+    const sec = retryAfterSec > 0 ? Math.min(180, Math.max(15, retryAfterSec)) : 35;
+    return { reason: '429_RPM', sec, badKey: false };
   }
   if (status === 408 || msg.includes('timeout') || msg.includes('abort')) {
-    return { reason: 'TIMEOUT', sec: 90, badKey: false };
+    return { reason: 'TIMEOUT', sec: 20, badKey: false };
   }
   if (status >= 500) {
     return { reason: `HTTP_${status}`, sec: 75, badKey: false };
@@ -580,20 +585,20 @@ function buildRoutePlan(lane, pool, inp) {
   const plans = {
     // VISION: Độc quyền Gemini
     vision: [
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 4 },
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 28000, maxKeys: 11 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 5 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 5 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 1 },
     ],
-    // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù
+    // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù, deep_reasoning
     priority: [
-      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 26000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 4 },
-      { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 22000, maxKeys: 2 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 4 },
-      { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 24000, maxKeys: 2 },
-      { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 22000, maxKeys: 2 },
+      { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 28000, maxKeys: 11 },
+      { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 20000, maxKeys: 5 },
+      { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 20000, maxKeys: 5 },
+      { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 24000, maxKeys: 2 },
+      { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 26000, maxKeys: 2 },
+      { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 24000, maxKeys: 2 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 1 },
     ],
     // AUTHOR: Giảng bài sư phạm SGK, S-Note, [MINDMAP] & Kiểm định đề fast_json
     author: [
@@ -822,7 +827,7 @@ async function callUpstreamJson(provider, model, apiKey, keyIdx, inp, timeoutMs,
       const retryAfterSec = parseRetryAfterSec(
         res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-requests')
       );
-      return { ok: false, status: res.status, error: rawText.slice(0, 240), retryAfterSec };
+      return { ok: false, status: res.status, error: rawText.slice(0, 1200), retryAfterSec };
     }
 
     maybePreemptRateLimit(res.headers, provider, model, keyIdx);
@@ -852,7 +857,7 @@ async function callUpstreamJson(provider, model, apiKey, keyIdx, inp, timeoutMs,
 
     const latencyMs = Date.now() - t0;
     recordEwma(provider, model, latencyMs);
-    const truncated = /max_tokens|length/i.test(String(finishReason));
+    const truncated = /max_tokens|length|recitation|safety|content_filter|other/i.test(String(finishReason));
 
     return { ok: true, text, finishReason, truncated, latencyMs };
   } catch (err) {
@@ -871,6 +876,7 @@ async function callUpstreamJson(provider, model, apiKey, keyIdx, inp, timeoutMs,
 async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutMs, pool, onChunk) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let idleTimer = null;
   const t0 = Date.now();
   let emittedAny = false;
   let fullText = '';
@@ -901,11 +907,18 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
       const retryAfterSec = parseRetryAfterSec(
         res.headers.get('retry-after') || res.headers.get('x-ratelimit-reset-requests')
       );
-      return { ok: false, emittedAny: false, status: res.status, error: errBody.slice(0, 240), retryAfterSec };
+      return { ok: false, emittedAny: false, status: res.status, error: errBody.slice(0, 1200), retryAfterSec };
     }
 
     clearTimeout(timer);
     maybePreemptRateLimit(res.headers, provider, model, keyIdx);
+
+    const idleLimitMs = Math.max(38000, timeoutMs);
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => ctrl.abort(), idleLimitMs);
+    };
+    resetIdle();
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -914,6 +927,7 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      resetIdle();
       buffer += decoder.decode(value, { stream: true });
 
       const lines = buffer.split('\n');
@@ -958,7 +972,7 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
 
     const latencyMs = Date.now() - t0;
     recordEwma(provider, model, latencyMs);
-    const truncated = /max_tokens|length/i.test(String(finishReason));
+    const truncated = /max_tokens|length|recitation|safety|content_filter|other/i.test(String(finishReason));
 
     return { ok: true, emittedAny: true, text: fullText, finishReason, truncated, latencyMs };
   } catch (err) {
@@ -972,6 +986,7 @@ async function callUpstreamStream(provider, model, apiKey, keyIdx, inp, timeoutM
     };
   } finally {
     clearTimeout(timer);
+    if (idleTimer) clearTimeout(idleTimer);
   }
 }
 
@@ -1038,7 +1053,11 @@ async function executeRouteJson(inp, pool, customPlan) {
 
     const totalKeys = pCfg.keys.length;
     const maxTry = Math.min(totalKeys, step.maxKeys || 4);
-    const startOffset = rrCounter++ % totalKeys;
+    const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
+    const isHeavyJson = inp.lane === 'priority' || inp.lane === 'council' || (inp.maxOutputTokens && inp.maxOutputTokens >= 4096);
+    const effectiveTimeout = (isHeavyJson && step.provider === 'gemini' && step.model === 'gemini-3-flash-preview')
+      ? Math.max(step.timeoutMs, 52000)
+      : (isHeavyJson ? Math.max(step.timeoutMs, 35000) : step.timeoutMs);
 
     let tried = 0;
     let truncatedOnThisModel = false;
@@ -1052,7 +1071,7 @@ async function executeRouteJson(inp, pool, customPlan) {
       }
 
       tried++;
-      const res = await callUpstreamJson(step.provider, step.model, pCfg.keys[kIdx], kIdx, inp, step.timeoutMs, pool);
+      const res = await callUpstreamJson(step.provider, step.model, pCfg.keys[kIdx], kIdx, inp, effectiveTimeout, pool);
       if (res.ok) {
         // KHIÊN CHỐNG CỤT CÂU (Truncation Guard): nếu chạm trần max_tokens, giữ làm bản dự phòng
         // và tự nhảy sang model/provider kế tiếp có trần token rộng hơn (trừ khi Admin khóa cứng preferredProvider)
@@ -1093,6 +1112,7 @@ async function executeRouteJson(inp, pool, customPlan) {
         res.retryAfterSec
       );
       trace.push(`FAIL:${step.provider}:${step.model}:k${kIdx + 1}:${failInfo.reason}`);
+      if (failInfo.reason === 'TIMEOUT') break;
     }
 
     if (truncatedOnThisModel) continue;
@@ -1429,7 +1449,7 @@ export default async function handler(req) {
 
             const totalKeys = pCfg.keys.length;
             const maxTry = Math.min(totalKeys, step.maxKeys || 4);
-            const startOffset = rrCounter++ % totalKeys;
+            const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
 
             let tried = 0;
             for (let i = 0; i < totalKeys && tried < maxTry; i++) {
@@ -1469,6 +1489,7 @@ export default async function handler(req) {
                     lane: inp.lane,
                     cached: false,
                     truncated: res.truncated,
+                    finishReason: res.finishReason,
                     latencyMs: res.latencyMs,
                   })}\n\n`
                 );
@@ -1489,9 +1510,11 @@ export default async function handler(req) {
 
               if (res.emittedAny) {
                 succeeded = true;
-                send(`data: ${JSON.stringify({ done: true, truncated: true, error: failInfo.reason })}\n\n`);
+                send(`data: ${JSON.stringify({ done: true, truncated: true, finishReason: failInfo.reason, error: failInfo.reason })}\n\n`);
                 send('data: [DONE]\n\n');
                 break;
+              }
+              if (failInfo.reason === 'TIMEOUT') break;
               }
             }
             if (succeeded) break;
