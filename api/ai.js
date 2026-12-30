@@ -9,8 +9,8 @@ export const config = {
   regions: ['sin1'],
 };
 
-const VERSION = 'V5.3.4';
-const CHANNEL = 'vercel-sin1-v5.3.4';
+const VERSION = 'V5.3.5';
+const CHANNEL = 'vercel-sin1-v5.3.5';
 let laneRrCounter = Date.now() % 97;
 
 const DEFAULT_ALLOWED_HOSTS = [
@@ -586,20 +586,20 @@ function buildRoutePlan(lane, pool, inp) {
     // VISION: Độc quyền Gemini
     vision: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 28000, maxKeys: 11 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 28000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 18000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 18000, maxKeys: 5 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 1 },
     ],
     // PRIORITY: Hình học [GEOM], chấm tự luận [CHAM], Trọng tài [TRONGTAI], Giám khảo mù, deep_reasoning
     priority: [
       { provider: 'gemini', model: 'gemini-3-flash-preview', timeoutMs: 28000, maxKeys: 11 },
+      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 28000, maxKeys: 11 },
       { provider: 'gemini', model: 'gemini-helium', timeoutMs: 30000, maxKeys: 11 },
       { provider: 'gemini', model: 'gemini-3.5-flash-lite', timeoutMs: 20000, maxKeys: 5 },
       { provider: 'gemini', model: 'gemini-3.1-flash-lite', timeoutMs: 20000, maxKeys: 5 },
       { provider: 'nvidia', model: 'deepseek-ai/deepseek-v4.1-flash', timeoutMs: 24000, maxKeys: 2 },
       { provider: 'cloudflare', model: '@cf/google/gemma-4-26b-a4b-it', timeoutMs: 26000, maxKeys: 2 },
       { provider: 'openrouter', model: 'openrouter/free', timeoutMs: 24000, maxKeys: 2 },
-      { provider: 'gemini', model: 'gemini-4-hydrogen', timeoutMs: 24000, maxKeys: 1 },
     ],
     // AUTHOR: Giảng bài sư phạm SGK, S-Note, [MINDMAP] & Kiểm định đề fast_json
     author: [
@@ -1067,7 +1067,7 @@ async function executeRouteJson(inp, pool, customPlan) {
     const maxTry = Math.min(totalKeys, step.maxKeys || 4);
     const startOffset = (Math.floor(Math.random() * totalKeys) + (rrCounter++)) % totalKeys;
     const isHeavyJson = inp.lane === 'priority' || inp.lane === 'council' || (inp.maxOutputTokens && inp.maxOutputTokens >= 4096);
-    const isTopReasoning = step.provider === 'gemini' && (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-helium');
+    const isTopReasoning = step.provider === 'gemini' && (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-4-hydrogen' || step.model === 'gemini-helium');
     const effectiveTimeout = (isHeavyJson && isTopReasoning)
       ? Math.max(step.timeoutMs, 52000)
       : (isHeavyJson ? Math.max(step.timeoutMs, 35000) : step.timeoutMs);
@@ -1414,7 +1414,7 @@ export default async function handler(req) {
   const isCacheTrusted = (lane, provider, model) => {
     if (lane === 'reflex') return true;
     if (lane === 'priority' || lane === 'council') {
-      return provider === 'gemini' && (model === 'gemini-3-flash-preview' || model === 'gemini-helium');
+      return provider === 'gemini' && (model === 'gemini-3-flash-preview' || model === 'gemini-4-hydrogen' || model === 'gemini-helium');
     }
     if (provider === 'gemini') return true;
     if (provider === 'cloudflare' && model === '@cf/google/gemma-4-26b-a4b-it') return true;
@@ -1479,7 +1479,7 @@ export default async function handler(req) {
               inp.prompt.length >= 2500;
             const isTopReasoning =
               step.provider === 'gemini' &&
-              (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-helium');
+              (step.model === 'gemini-3-flash-preview' || step.model === 'gemini-4-hydrogen' || step.model === 'gemini-helium');
             const effectiveTimeout = (isHeavySse && isTopReasoning)
               ? Math.max(step.timeoutMs, 52000)
               : (isHeavySse ? Math.max(step.timeoutMs, 35000) : step.timeoutMs);
